@@ -146,7 +146,11 @@ func startLogin(h *http.Client, base string, fields url.Values) string {
 	content := bodyOf(response)
 	Expect(content).To(ContainSubstring("Redirect host"))
 	Expect(content).To(ContainSubstring("127.0.0.1:40901"))
-	Expect(response.Header.Get("Content-Security-Policy")).To(ContainSubstring("frame-ancestors 'none'"))
+	Expect(response.Header.Get("Content-Security-Policy")).To(And(
+		ContainSubstring("default-src 'none'"), ContainSubstring("frame-ancestors 'none'"),
+		ContainSubstring("base-uri 'none'"), Not(ContainSubstring("form-action")),
+	))
+	Expect(response.Header.Get("Referrer-Policy")).To(Equal("strict-origin"))
 	Expect(response.Cookies()).To(HaveLen(1))
 	Expect(response.Cookies()[0].Secure).To(BeTrue())
 	Expect(response.Cookies()[0].HttpOnly).To(BeTrue())
@@ -162,6 +166,7 @@ func localForm(session string) url.Values {
 func approve(h *http.Client, base, session string) *url.URL {
 	response := post(h, base, "/auth/login", localForm(session), "Origin", "https://sidecar.example.test")
 	Expect(response.StatusCode).To(Equal(303))
+	Expect(response.Header.Get("Referrer-Policy")).To(Equal("no-referrer"))
 	target, err := response.Location()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(target.Query().Get("iss")).To(Equal(fixtureIssuer))

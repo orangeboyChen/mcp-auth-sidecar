@@ -112,6 +112,7 @@ var _ = Describe("optional OIDC login", func() {
 		mode.Store("")
 		response := post(h, ts.URL, "/auth/oidc/start", url.Values{"session": {session}})
 		Expect(response.StatusCode).To(Equal(303))
+		Expect(response.Header.Get("Referrer-Policy")).To(Equal("no-referrer"))
 		location, err := response.Location()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(location.Host).To(Equal(strings.TrimPrefix(provider.URL, "https://")))

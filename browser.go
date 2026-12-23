@@ -50,7 +50,11 @@ func (s *server) renderLogin(w http.ResponseWriter, session browserSession, badP
 	if s.cfg.oidcIssuer != "" {
 		oidc = s.cfg.issuerURL.Path + "/oidc/start"
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+	// Browsers can apply form-action to redirect chains. These same-origin forms
+	// may redirect to a registered client callback or the configured OIDC provider.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+	// Preserve the Origin header on form submissions while keeping the consent URL out of the referrer.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if badPassword {
 		w.WriteHeader(http.StatusUnauthorized)
