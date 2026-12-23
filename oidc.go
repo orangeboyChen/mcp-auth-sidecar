@@ -70,8 +70,12 @@ func (s *server) provider(ctx context.Context) (*oidc.Provider, oauth2.Config, e
 	if !slices.Contains(metadata.PKCE, "S256") {
 		return nil, oauth2.Config{}, errors.New("OIDC provider must advertise S256")
 	}
+	scopes := []string{oidc.ScopeOpenID}
+	if len(s.cfg.oidcEmails) != 0 {
+		scopes = append(scopes, "email")
+	}
 	return provider, oauth2.Config{ClientID: s.cfg.oidcID, ClientSecret: s.cfg.oidcSecret, Endpoint: endpoint,
-		RedirectURL: s.cfg.issuer + "/oidc/callback", Scopes: []string{oidc.ScopeOpenID}}, nil
+		RedirectURL: s.cfg.issuer + "/oidc/callback", Scopes: scopes}, nil
 }
 
 func oidcProof(kind, browser, state string) string {
@@ -137,7 +141,7 @@ func (s *server) finishOIDC(w http.ResponseWriter, r *http.Request) {
 	raw, _ := tokens.Extra("id_token").(string)
 	claims, err := provider.Verifier(&oidc.Config{ClientID: s.cfg.oidcID}).Verify(ctx, raw)
 	if err != nil || claims.Issuer != s.cfg.oidcIssuer || len(claims.Audience) != 1 ||
-		!equalSecret(claims.Nonce, oidcProof("nonce", session.browser, state)) || !s.cfg.oidcSubjects[claims.Subject] {
+		!equalSecret(claims.Nonce, oidcProof("nonce", session.browser, state)) || claims.Subject == "" {
 		oauthError(w, http.StatusUnauthorized, "access_denied")
 		return
 	}
@@ -145,8 +149,17 @@ func (s *server) finishOIDC(w http.ResponseWriter, r *http.Request) {
 	// registered OIDC client and verifies the authorized party when supplied.
 	var identity struct {
 		AuthorizedParty *string `json:"azp"`
+		Email           string  `json:"email"`
+		EmailVerified   bool    `json:"email_verified"`
 	}
 	if err := claims.Claims(&identity); err != nil || (identity.AuthorizedParty != nil && *identity.AuthorizedParty != s.cfg.oidcID) {
+		oauthError(w, http.StatusUnauthorized, "access_denied")
+		return
+	}
+	// An email allowlist is opt-in and only trusts an explicitly verified
+	// claim in the signed ID token from the configured issuer. Keep the
+	// immutable issuer/subject identity for grants, never the email.
+	if !s.cfg.oidcSubjects[claims.Subject] && !(identity.EmailVerified && s.cfg.oidcEmails[identity.Email]) {
 		oauthError(w, http.StatusUnauthorized, "access_denied")
 		return
 	}

@@ -37,7 +37,8 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `OIDC_ISSUER_URL` | Disabled | Optional OIDC provider's exact HTTPS issuer. |
 | `OIDC_CLIENT_ID` | Required with OIDC | Client ID issued by the OIDC provider to the sidecar. |
 | `OIDC_CLIENT_SECRET` | Required with OIDC | Confidential client secret issued by that provider. |
-| `OIDC_ALLOWED_SUBJECTS` | Required with OIDC | Comma-separated exact `sub` values from the configured issuer. |
+| `OIDC_ALLOWED_SUBJECTS` | Optional with OIDC | Comma-separated exact `sub` values from the configured issuer. |
+| `OIDC_ALLOWED_EMAILS` | Optional with OIDC | Comma-separated exact email addresses; requests the email scope and requires a signed ID token with `email_verified: true`. Configure at least one subject or verified email. |
 
 Generate a hash locally from standard input. Enter a passphrase between 12 and 72 bytes.
 
@@ -159,3 +160,5 @@ CI runs source and PostgreSQL checks and runs Docker smoke tests on native Linux
 - [Protected Resource Metadata (RFC 9728)](https://www.rfc-editor.org/rfc/rfc9728), [Authorization Server Metadata (RFC 8414)](https://www.rfc-editor.org/rfc/rfc8414), and [Authorization Server Issuer Identification (RFC 9207)](https://www.rfc-editor.org/rfc/rfc9207)
 - [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/) and [Dynamic Client Registration (RFC 7591)](https://www.rfc-editor.org/rfc/rfc7591)
 - [PKCE (RFC 7636)](https://www.rfc-editor.org/rfc/rfc7636), [Resource Indicators (RFC 8707)](https://www.rfc-editor.org/rfc/rfc8707), and [Token Revocation (RFC 7009)](https://www.rfc-editor.org/rfc/rfc7009)
+
+When configuring OIDC, at least one exact subject or verified email is required. Email matching is opt-in, case-sensitive, and requires an affirmative signed `email_verified` claim. Grant identity remains the verified issuer and subject. Local administrator login remains available when the provider is unavailable.

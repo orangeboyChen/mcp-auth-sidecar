@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"path"
@@ -26,7 +27,7 @@ type config struct {
 	dcr                                          bool
 	trusted                                      []netip.Prefix
 	oidcIssuer, oidcID, oidcSecret               string
-	oidcSubjects                                 map[string]bool
+	oidcSubjects, oidcEmails                     map[string]bool
 }
 
 type refreshPolicy struct {
@@ -46,7 +47,7 @@ func loadConfig(get func(string) string) (config, error) {
 		issuer: get("ISSUER_URL"), resource: get("RESOURCE_URL"),
 		username: value("ADMIN_USERNAME", "admin"), password: []byte(get("ADMIN_PASSWORD_HASH")),
 		oidcIssuer: get("OIDC_ISSUER_URL"), oidcID: get("OIDC_CLIENT_ID"), oidcSecret: get("OIDC_CLIENT_SECRET"),
-		oidcSubjects: map[string]bool{},
+		oidcSubjects: map[string]bool{}, oidcEmails: map[string]bool{},
 	}
 	if cfg.database == "" {
 		return cfg, errors.New("DATABASE_URL is required")
@@ -117,9 +118,20 @@ func loadConfig(get func(string) string) (config, error) {
 			cfg.oidcSubjects[subject] = true
 		}
 	}
-	if cfg.oidcIssuer != "" || cfg.oidcID != "" || cfg.oidcSecret != "" || len(cfg.oidcSubjects) > 0 {
-		if _, err := serviceURL(cfg.oidcIssuer, true); err != nil || cfg.oidcID == "" || cfg.oidcSecret == "" || len(cfg.oidcSubjects) == 0 {
-			return cfg, errors.New("OIDC requires an HTTPS issuer, a client ID and secret, and allowed subjects")
+	if raw := get("OIDC_ALLOWED_EMAILS"); raw != "" {
+		for s := range strings.SplitSeq(raw, ",") {
+			email := strings.TrimSpace(s)
+			address, err := mail.ParseAddress(email)
+			if err != nil || address.Address != email || address.Name != "" || len(email) > 254 || strings.ContainsFunc(email, unicode.IsControl) {
+				return cfg, errors.New("OIDC_ALLOWED_EMAILS contains an invalid email")
+			}
+			cfg.oidcEmails[email] = true
+		}
+	}
+	allowed := len(cfg.oidcSubjects) + len(cfg.oidcEmails)
+	if cfg.oidcIssuer != "" || cfg.oidcID != "" || cfg.oidcSecret != "" || allowed > 0 {
+		if _, err := serviceURL(cfg.oidcIssuer, true); err != nil || cfg.oidcID == "" || cfg.oidcSecret == "" || allowed == 0 {
+			return cfg, errors.New("OIDC requires an HTTPS issuer, a client ID and secret, and allowed subjects or verified emails")
 		}
 	}
 	routes := []string{"/healthz", "/readyz", metadataPath(cfg.resourceURL), "/.well-known/oauth-authorization-server" + cfg.issuerURL.Path}

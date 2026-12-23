@@ -90,6 +90,24 @@ var _ = Describe("optional OIDC login", func() {
 					claims["azp"] = 42
 				case "good-code":
 					claims["azp"] = cfg.oidcID
+				case "verified-email", "unverified-email", "missing-email-verification", "different-email", "empty-subject", "malformed-email-verification", "wrong-email-case":
+					claims["sub"] = "email-owner-sub"
+					claims["email"] = "owner@example.test"
+					claims["email_verified"] = true
+					switch r.FormValue("code") {
+					case "unverified-email":
+						claims["email_verified"] = false
+					case "missing-email-verification":
+						delete(claims, "email_verified")
+					case "different-email":
+						claims["email"] = "someone@example.test"
+					case "empty-subject":
+						claims["sub"] = ""
+					case "malformed-email-verification":
+						claims["email_verified"] = "true"
+					case "wrong-email-case":
+						claims["email"] = "OWNER@example.test"
+					}
 				}
 				token := signedIDToken(key, claims)
 				if r.FormValue("code") == "bad-signature" {
@@ -107,6 +125,7 @@ var _ = Describe("optional OIDC login", func() {
 		issuer = provider.URL + "/"
 		cfg.oidcIssuer, cfg.oidcID, cfg.oidcSecret = issuer, "sidecar-test", "synthetic-client-secret"
 		cfg.oidcSubjects = map[string]bool{"allowed-sub": true}
+		cfg.oidcEmails = map[string]bool{"owner@example.test": true}
 		s := newServer(cfg, db)
 		s.oidcHTTP.Transport = oidcTransport{base: provider.Client().Transport}
 		ts, h := site(s)
@@ -130,6 +149,7 @@ var _ = Describe("optional OIDC login", func() {
 		Expect(data.Get("code_challenge_method")).To(Equal("S256"))
 		Expect(data.Get("nonce")).NotTo(BeEmpty())
 		Expect(data.Get("response_type")).To(Equal("code"))
+		Expect(data.Get("scope")).To(Equal("openid email"))
 		authQuery.Store(&data)
 		callback := func(code, state, from string) *http.Response {
 			q := url.Values{"code": {code}, "state": {state}}
@@ -159,6 +179,27 @@ var _ = Describe("optional OIDC login", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(family.Subject).To(Equal("oidc:" + issuer + "\nallowed-sub"))
 		Expect(callback("good-code", state, issuer).StatusCode).To(Equal(400))
+
+		emailVerifier := randomValue()
+		emailSession := startLogin(h, ts.URL, authorizeFields(clientID, emailVerifier))
+		response = post(h, ts.URL, "/auth/oidc/start", url.Values{"session": {emailSession}})
+		Expect(response.StatusCode).To(Equal(303))
+		location, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		emailData := location.Query()
+		authQuery.Store(&emailData)
+		emailState := emailData.Get("state")
+		for _, code := range []string{"unverified-email", "missing-email-verification", "different-email", "empty-subject", "malformed-email-verification", "wrong-email-case"} {
+			Expect(callback(code, emailState, issuer).StatusCode).To(Equal(401), code)
+		}
+		response = callback("verified-email", emailState, issuer)
+		Expect(response.StatusCode).To(Equal(303))
+		target, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		emailPair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(clientID, emailVerifier, target.Query().Get("code"))))
+		family, err = db.accessGrant(ctx, emailPair.Access, cfg.issuer, cfg.resource)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(family.Subject).To(Equal("oidc:" + issuer + "\nemail-owner-sub"))
 
 		mode.Store("outage")
 		local := startLogin(h, ts.URL, authorizeFields(clientID, randomValue()))

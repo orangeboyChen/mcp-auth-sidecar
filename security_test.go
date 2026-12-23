@@ -46,7 +46,8 @@ var _ = Describe("defensive configuration and URL policy", func() {
 			{"UPSTREAM_GRANT_STATUS_TOKEN", "short"}, {"REFRESH_TOKEN_TTL", "500ms"},
 			{"REFRESH_TOKEN_SLIDING", "maybe"}, {"REFRESH_TOKEN_MAX_LIFETIME", "invalid"},
 			{"CIMD_TRUSTED_CIDRS", "::ffff:198.18.0.0/112"}, {"OIDC_ISSUER_URL", "https://oidc.example.test"},
-			{"OIDC_ALLOWED_SUBJECTS", "user-a,,user-b"},
+			{"OIDC_ALLOWED_SUBJECTS", "user-a,,user-b"}, {"OIDC_ALLOWED_EMAILS", "not-an-email"},
+			{"OIDC_ALLOWED_EMAILS", "owner@example.test,,other@example.test"}, {"OIDC_ALLOWED_EMAILS", "Owner <owner@example.test>"},
 		} {
 			env := envFixture()
 			env[tt.key] = tt.value
@@ -149,6 +150,20 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(err).To(MatchError(errClient))
 		_, err = transport.DialContext(ctx, "tcp", "missing-port")
 		Expect(err).To(MatchError(errClient))
+	})
+
+	It("allows an exact verified email instead of an immutable subject in OIDC configuration", func() {
+		env := envFixture()
+		env["OIDC_ISSUER_URL"] = "https://identity.example.test"
+		env["OIDC_CLIENT_ID"] = "fixture"
+		env["OIDC_CLIENT_SECRET"] = "synthetic-secret"
+		_, err := loadConfig(lookup(env))
+		Expect(err).To(MatchError(ContainSubstring("allowed subjects or verified emails")))
+		env["OIDC_ALLOWED_EMAILS"] = "owner@example.test, other@example.test"
+		cfg, err := loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.oidcSubjects).To(BeEmpty())
+		Expect(cfg.oidcEmails).To(Equal(map[string]bool{"owner@example.test": true, "other@example.test": true}))
 	})
 
 	It("validates metadata fields and cache freshness without accepting malformed or ambiguous JSON", func() {
