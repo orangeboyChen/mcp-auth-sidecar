@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-auth-sidecar
+type: Opaque
+stringData:
+  DATABASE_URL: "postgres://sidecar:REPLACE_WITH_URL_ENCODED_PASSWORD@postgres.database.svc:5432/sidecar?sslmode=verify-full"
+  ADMIN_PASSWORD_HASH: "REPLACE_WITH_BCRYPT_HASH"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp
+  template:
+    metadata:
+      labels:
+        app: mcp
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: upstream
+          image: example.invalid/your-mcp-server:replace-me
+          # Adapt the flags to your MCP image and bind on Pod loopback.
+          args: ["--listen", "127.0.0.1:3000"]
+        - name: auth
+          image: example.invalid/mcp-auth-sidecar:replace-with-verified-image
+          ports:
+            - name: auth
+              containerPort: 8080
+          env:
+            - name: ISSUER_URL
+              value: https://mcp.example.com
+            - name: RESOURCE_URL
+              value: https://mcp.example.com/mcp
+            - name: UPSTREAM_URL
+              value: http://127.0.0.1:3000/mcp
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-auth-sidecar
+                  key: DATABASE_URL
+            - name: ADMIN_PASSWORD_HASH
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-auth-sidecar
+                  key: ADMIN_PASSWORD_HASH
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: auth
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: auth
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp
+spec:
+  selector:
+    app: mcp
+  ports:
+    - name: auth-http
+      port: 8080
+      targetPort: auth
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-auth-port-only
+spec:
+  podSelector:
+    matchLabels:
+      app: mcp
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mcp
+spec:
+  tls:
+    - hosts: [mcp.example.com]
+      secretName: mcp-example-com-tls
+  rules:
+    - host: mcp.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mcp
+                port:
+                  name: auth-http

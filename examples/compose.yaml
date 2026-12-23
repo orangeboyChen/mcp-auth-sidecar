@@ -1,0 +1,48 @@
+services:
+  sidecar:
+    build:
+      context: ..
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      ISSUER_URL: ${ISSUER_URL:?Set ISSUER_URL in .env}
+      RESOURCE_URL: ${RESOURCE_URL:?Set RESOURCE_URL in .env}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?Set ADMIN_PASSWORD_HASH in .env}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      UPSTREAM_URL: ${UPSTREAM_URL:-http://127.0.0.1:3000/mcp}
+      LISTEN_ADDR: ${LISTEN_ADDR:-:8080}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-8388608}
+      ENABLE_DCR: ${ENABLE_DCR:-true}
+      STATIC_BEARER_TOKEN: ${STATIC_BEARER_TOKEN:-}
+      CIMD_TRUSTED_CIDRS: ${CIMD_TRUSTED_CIDRS:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_ALLOWED_SUBJECTS: ${OIDC_ALLOWED_SUBJECTS:-}
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  upstream:
+    image: ${MCP_UPSTREAM_IMAGE:?Set MCP_UPSTREAM_IMAGE in .env}
+    network_mode: service:sidecar
+    # Adapt the argument names to the upstream image. Keep its listener on loopback.
+    command: ["--listen", "127.0.0.1:3000"]
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: sidecar
+      POSTGRES_DB: sidecar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sidecar", "-d", "sidecar"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - database:/var/lib/postgresql/data
+volumes:
+  database:

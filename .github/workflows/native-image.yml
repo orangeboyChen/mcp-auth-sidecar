@@ -1,0 +1,77 @@
+name: Native container images
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: linux/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      LOCAL_IMAGE: mcp-auth-sidecar:smoke
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Confirm this runner is native and select a builder
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          docker buildx create --use --driver docker-container
+      - name: Build the native image for CI
+        if: ${{ !inputs.publish }}
+        run: docker buildx build --platform "linux/$ARCH" --provenance=false --load --tag "$LOCAL_IMAGE" .
+      - name: Build and push the native image by digest
+        id: platform
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "linux/$ARCH" --provenance=false \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file image-metadata.json .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' image-metadata.json)
+          printf 'ref=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Exercise OAuth and MCP proxying in the native container
+        env:
+          REGISTRY_IMAGE: ${{ steps.platform.outputs.ref }}
+        run: |
+          image="$LOCAL_IMAGE"
+          if [[ -n "$REGISTRY_IMAGE" ]]; then
+            image="$REGISTRY_IMAGE"
+            docker pull --platform "linux/$ARCH" "$image"
+          fi
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          ./scripts/smoke-image.sh "$image"
+          size=$(docker image inspect --format '{{.Size}}' "$image")
+          printf 'Native linux/%s image size: %s bytes\n' "$ARCH" "$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$REGISTRY_IMAGE" ]]; then
+            printf '%s\n' "${REGISTRY_IMAGE##*@}" > "digest-$ARCH"
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: inputs.publish
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
