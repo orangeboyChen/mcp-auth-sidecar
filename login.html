@@ -4,31 +4,45 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Authorize MCP access</title>
+<style>{{.Style}}</style>
 </head>
 <body>
-<main>
-<h1>Authorize MCP access</h1>
-<p><strong>{{.Name}}</strong> is requesting access to <code>{{.Resource}}</code>.</p>
-<p>Client ID <code>{{.Client}}</code></p>
-<p>Redirect host <strong>{{.Host}}</strong></p>
-<p>Redirect URI <code>{{.Redirect}}</code></p>
-{{if .Loopback}}<p>Only continue if you started this request in the local client. Another application on this device can claim the redirect address.</p>{{end}}
-<p>Permission <code>mcp:access</code> grants access to the operations exposed by this MCP server.</p>
-{{if .BadPassword}}<p role="alert">The username or password was incorrect.</p>{{end}}
-<form method="post" action="{{.Login}}">
-<input type="hidden" name="session" value="{{.ID}}">
-<label>Username <input name="username" autocomplete="username" required></label>
-<label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-<button name="action" value="allow" type="submit">Sign in and authorize</button>
-</form>
-{{if .OIDC}}<form method="post" action="{{.OIDC}}">
-<input type="hidden" name="session" value="{{.ID}}">
-<button type="submit">Sign in with the identity provider and authorize</button>
-</form>{{end}}
-<form method="post" action="{{.Login}}">
-<input type="hidden" name="session" value="{{.ID}}">
-<button name="action" value="deny" type="submit">Deny access</button>
-</form>
+<main class="card" aria-labelledby="title">
+  <header class="masthead">
+    <div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3 4 6v6c0 5 3.8 7.8 8 9 4.2-1.2 8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg></div>
+    <span class="eyebrow">MCP AUTHORIZATION</span>
+  </header>
+  <h1 id="title">Authorize access</h1>
+  <p class="intro"><strong>{{.Name}}</strong> wants to connect to this MCP server on your behalf.</p>
+  <section class="summary" aria-label="Authorization details">
+    <div class="row"><span class="label">Resource</span><code>{{.Resource}}</code></div>
+    <div class="row"><span class="label">Redirect host</span><strong>{{.Host}}</strong></div>
+    <div class="row"><span class="label">Permission</span><div><code>mcp:access</code><p>Access to the operations exposed by this server.</p></div></div>
+    <details><summary>Connection details</summary>
+      <div class="row"><span class="label">Client ID</span><code>{{.Client}}</code></div>
+      <div class="row"><span class="label">Redirect URI</span><code>{{.Redirect}}</code></div>
+    </details>
+  </section>
+  {{if .Loopback}}<p class="notice">Only continue if you started this request in the local client. Another application on this device can claim the redirect address.</p>{{end}}
+  {{if .OIDC}}<form method="post" action="{{.OIDC}}" class="action">
+    <input type="hidden" name="session" value="{{.ID}}">
+    <button type="submit" class="primary">Continue with OAuth provider <span aria-hidden="true">→</span></button>
+  </form>{{end}}
+  {{if .LocalLogin}}
+    {{if .BadPassword}}<p class="error" role="alert">The username or password was incorrect.</p>{{end}}
+    <form method="post" action="{{.Login}}" class="local">
+      <input type="hidden" name="session" value="{{.ID}}">
+      {{if .OIDC}}<p class="alternate">Alternative sign-in</p>{{end}}
+      <label>Username <input name="username" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button name="action" value="allow" type="submit" class="{{if .OIDC}}secondary{{else}}primary{{end}}">Sign in and authorize</button>
+    </form>
+  {{end}}
+  <form method="post" action="{{.Login}}" class="action">
+    <input type="hidden" name="session" value="{{.ID}}">
+    <button name="action" value="deny" type="submit" class="secondary">Deny access</button>
+  </form>
+  <footer>Only authorize a request you recognize.</footer>
 </main>
 </body>
 </html>

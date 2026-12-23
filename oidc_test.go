@@ -90,6 +90,24 @@ var _ = Describe("optional OIDC login", func() {
 					claims["azp"] = 42
 				case "good-code":
 					claims["azp"] = cfg.oidcID
+				case "verified-email", "unverified-email", "missing-email-verification", "different-email", "empty-subject", "malformed-email-verification", "wrong-email-case":
+					claims["sub"] = "email-owner-sub"
+					claims["email"] = "owner@example.test"
+					claims["email_verified"] = true
+					switch r.FormValue("code") {
+					case "unverified-email":
+						claims["email_verified"] = false
+					case "missing-email-verification":
+						delete(claims, "email_verified")
+					case "different-email":
+						claims["email"] = "someone@example.test"
+					case "empty-subject":
+						claims["sub"] = ""
+					case "malformed-email-verification":
+						claims["email_verified"] = "true"
+					case "wrong-email-case":
+						claims["email"] = "OWNER@example.test"
+					}
 				}
 				token := signedIDToken(key, claims)
 				if r.FormValue("code") == "bad-signature" {
@@ -107,6 +125,7 @@ var _ = Describe("optional OIDC login", func() {
 		issuer = provider.URL + "/"
 		cfg.oidcIssuer, cfg.oidcID, cfg.oidcSecret = issuer, "sidecar-test", "synthetic-client-secret"
 		cfg.oidcSubjects = map[string]bool{"allowed-sub": true}
+		cfg.oidcEmails = map[string]bool{"owner@example.test": true}
 		s := newServer(cfg, db)
 		s.oidcHTTP.Transport = oidcTransport{base: provider.Client().Transport}
 		ts, h := site(s)
@@ -130,6 +149,7 @@ var _ = Describe("optional OIDC login", func() {
 		Expect(data.Get("code_challenge_method")).To(Equal("S256"))
 		Expect(data.Get("nonce")).NotTo(BeEmpty())
 		Expect(data.Get("response_type")).To(Equal("code"))
+		Expect(data.Get("scope")).To(Equal("openid email"))
 		authQuery.Store(&data)
 		callback := func(code, state, from string) *http.Response {
 			q := url.Values{"code": {code}, "state": {state}}
@@ -160,10 +180,63 @@ var _ = Describe("optional OIDC login", func() {
 		Expect(family.Subject).To(Equal("oidc:" + issuer + "\nallowed-sub"))
 		Expect(callback("good-code", state, issuer).StatusCode).To(Equal(400))
 
+		emailVerifier := randomValue()
+		emailSession := startLogin(h, ts.URL, authorizeFields(clientID, emailVerifier))
+		response = post(h, ts.URL, "/auth/oidc/start", url.Values{"session": {emailSession}})
+		Expect(response.StatusCode).To(Equal(303))
+		location, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		emailData := location.Query()
+		authQuery.Store(&emailData)
+		emailState := emailData.Get("state")
+		for _, code := range []string{"unverified-email", "missing-email-verification", "different-email", "empty-subject", "malformed-email-verification", "wrong-email-case"} {
+			Expect(callback(code, emailState, issuer).StatusCode).To(Equal(401), code)
+		}
+		response = callback("verified-email", emailState, issuer)
+		Expect(response.StatusCode).To(Equal(303))
+		target, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		emailPair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(clientID, emailVerifier, target.Query().Get("code"))))
+		family, err = db.accessGrant(ctx, emailPair.Access, cfg.issuer, cfg.resource)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(family.Subject).To(Equal("oidc:" + issuer + "\nemail-owner-sub"))
+
 		mode.Store("outage")
 		local := startLogin(h, ts.URL, authorizeFields(clientID, randomValue()))
 		Expect(post(h, ts.URL, "/auth/oidc/start", url.Values{"session": {local}}).StatusCode).To(Equal(503))
 		Expect(approve(h, ts.URL, local).Query().Get("code")).NotTo(BeEmpty())
+
+		// With an external provider configured and no legacy credential,
+		// neither the page nor the POST endpoint exposes local login.
+		mode.Store("")
+		externalOnly := cfg
+		externalOnly.password = nil
+		externalServer := newServer(externalOnly, db)
+		externalServer.oidcHTTP.Transport = oidcTransport{base: provider.Client().Transport}
+		externalTS, externalClient := site(externalServer)
+		externalVerifier := randomValue()
+		fields := authorizeFields(clientID, externalVerifier)
+		page := request(externalClient, "GET", externalTS.URL+"/auth/authorize?"+fields.Encode(), "", "")
+		Expect(page.StatusCode).To(Equal(200))
+		content := bodyOf(page)
+		Expect(content).To(ContainSubstring("Continue with OAuth provider"))
+		Expect(content).NotTo(ContainSubstring(`name="username"`))
+		Expect(content).NotTo(ContainSubstring(`name="password"`))
+		Expect(page.Header.Get("Content-Security-Policy")).To(ContainSubstring("style-src 'sha256-" + loginStyleHash() + "'"))
+		Expect(content).To(ContainSubstring("<style>" + loginCSS + "</style>"))
+		externalSession := sessionField.FindStringSubmatch(content)[1]
+		Expect(post(externalClient, externalTS.URL, "/auth/login", localForm(externalSession)).StatusCode).To(Equal(401))
+		response = post(externalClient, externalTS.URL, "/auth/oidc/start", url.Values{"session": {externalSession}})
+		Expect(response.StatusCode).To(Equal(303))
+		location, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		externalData := location.Query()
+		authQuery.Store(&externalData)
+		response = request(externalClient, "GET", externalTS.URL+"/auth/oidc/callback?"+url.Values{"code": {"verified-email"}, "state": {externalData.Get("state")}}.Encode(), "", "")
+		Expect(response.StatusCode).To(Equal(303))
+		target, err = response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pairFrom(post(externalClient, externalTS.URL, "/auth/token", exchangeFields(clientID, externalVerifier, target.Query().Get("code")))).Refresh).NotTo(BeEmpty())
 	})
 
 	It("refuses plaintext transport, redirects and oversized OIDC documents", func() {

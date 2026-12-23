@@ -25,7 +25,7 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `UPSTREAM_URL` | `http://127.0.0.1:3000/mcp` | Private MCP endpoint. For a standalone service, use an administrator-controlled private HTTP or HTTPS address. |
 | `LISTEN_ADDR` | `:8080` | Private HTTP bind address. |
 | `ADMIN_USERNAME` | `admin` | Local administrator username. |
-| `ADMIN_PASSWORD_HASH` | Required | Bcrypt hash with cost 12 through 16. |
+| `ADMIN_PASSWORD_HASH` | Disabled | Optional legacy local login; a bcrypt hash with cost 12 through 16. Omit for external-provider-only login. |
 | `ENABLE_DCR` | `true` | Advertise and accept RFC 7591 dynamic client registration. Turn this off after registration if all clients already have a client ID. |
 | `MAX_REQUEST_BYTES` | `8388608` | Maximum inbound MCP request body, up to 64 MiB. |
 | `STATIC_BEARER_TOKEN` | Disabled | Independent static credential for trusted clients that can set an Authorization header. Supply a randomly generated, URL-safe value of at least 32 characters. |
@@ -37,7 +37,8 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `OIDC_ISSUER_URL` | Disabled | Optional OIDC provider's exact HTTPS issuer. |
 | `OIDC_CLIENT_ID` | Required with OIDC | Client ID issued by the OIDC provider to the sidecar. |
 | `OIDC_CLIENT_SECRET` | Required with OIDC | Confidential client secret issued by that provider. |
-| `OIDC_ALLOWED_SUBJECTS` | Required with OIDC | Comma-separated exact `sub` values from the configured issuer. |
+| `OIDC_ALLOWED_SUBJECTS` | Optional with OIDC | Comma-separated exact `sub` values from the configured issuer. |
+| `OIDC_ALLOWED_EMAILS` | Optional with OIDC | Comma-separated exact email addresses; requests the email scope and requires a signed ID token with `email_verified: true`. Configure at least one subject or verified email. |
 
 Generate a hash locally from standard input. Enter a passphrase between 12 and 72 bytes.
 
@@ -51,7 +52,7 @@ The same subcommand is available with `docker run --rm -i IMAGE hash-password`. 
 
 ### Docker Compose
 
-1. Copy [the environment template](.env.example) to `.env`. Set a DNS name, database credentials, your local administrator hash, and your upstream image. Use the URL-encoded database password in `DATABASE_URL`.
+1. Copy [the environment template](.env.example) to `.env`. Set a DNS name, database credentials, your external OAuth provider configuration (or explicit legacy login hash), and your upstream image. Use the URL-encoded database password in `DATABASE_URL`.
 2. Set the upstream's actual flags in [the Compose example](examples/compose.yaml). It shares the sidecar's network namespace and must bind to `127.0.0.1:3000`.
 3. Run `docker compose --env-file .env -f examples/compose.yaml up --build`.
 4. Terminate public TLS at a reverse proxy and forward the configured host to `127.0.0.1:8080`. Keep public plaintext HTTP restricted to an HTTPS redirect. Disable SSE response buffering, preserve the request path, and allow long-lived connections.
@@ -81,7 +82,7 @@ In fixed mode, a refresh grant expires `REFRESH_TOKEN_TTL` after issuance. With 
 
 ### OIDC login
 
-Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, including any issuer path. The provider must advertise PKCE S256 and HTTPS authorization, token, and JWKS endpoints. Set the four OIDC environment variables and allow only the provider's immutable subject IDs. The sidecar verifies the ID token signature, issuer, expiry, nonce, and subject. It requires the OIDC client ID as the sole audience and validates the authorized party claim when present. Local password login remains available during an OIDC outage.
+Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, including any issuer path. The provider must advertise PKCE S256 and HTTPS authorization, token, and JWKS endpoints. Configure the OAuth provider issuer, client ID, client secret and an explicit subject or verified-email allowlist. The sidecar verifies the ID token signature, issuer, expiry, nonce, and subject. It requires the OIDC client ID as the sole audience and validates the authorized party claim when present. Legacy local login is available only if an administrator explicitly configures a password hash; omit it for external-provider-only authorization. A configured static Bearer credential is independent of browser login.
 
 ### Static Bearer authentication
 
@@ -159,3 +160,5 @@ CI runs source and PostgreSQL checks and runs Docker smoke tests on native Linux
 - [Protected Resource Metadata (RFC 9728)](https://www.rfc-editor.org/rfc/rfc9728), [Authorization Server Metadata (RFC 8414)](https://www.rfc-editor.org/rfc/rfc8414), and [Authorization Server Issuer Identification (RFC 9207)](https://www.rfc-editor.org/rfc/rfc9207)
 - [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/) and [Dynamic Client Registration (RFC 7591)](https://www.rfc-editor.org/rfc/rfc7591)
 - [PKCE (RFC 7636)](https://www.rfc-editor.org/rfc/rfc7636), [Resource Indicators (RFC 8707)](https://www.rfc-editor.org/rfc/rfc8707), and [Token Revocation (RFC 7009)](https://www.rfc-editor.org/rfc/rfc7009)
+
+When configuring OIDC, at least one exact subject or verified email is required. Email matching is opt-in, case-sensitive, and requires an affirmative signed `email_verified` claim. Grant identity remains the verified issuer and subject. If no password hash is configured, local login is disabled both in the UI and at the endpoint.

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"errors"
 	"html/template"
 	"net/http"
@@ -13,7 +15,15 @@ import (
 //go:embed login.html
 var loginHTML string
 
+//go:embed login.css
+var loginCSS string
+
 var loginPage = template.Must(template.New("login").Parse(loginHTML))
+
+func loginStyleHash() string {
+	hash := sha256.Sum256([]byte(loginCSS))
+	return base64.StdEncoding.EncodeToString(hash[:])
+}
 
 const browserCookie = "__Host-mcp-auth"
 
@@ -51,7 +61,7 @@ func (s *server) renderLogin(w http.ResponseWriter, session browserSession, badP
 	}
 	// Browsers can apply form-action to redirect chains. These same-origin forms
 	// may redirect to a registered client callback or the configured OIDC provider.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-"+loginStyleHash()+"'")
 	// Preserve the Origin header on form submissions while keeping the consent URL out of the referrer.
 	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -60,9 +70,11 @@ func (s *server) renderLogin(w http.ResponseWriter, session browserSession, badP
 	}
 	_ = loginPage.Execute(w, struct {
 		Name, Client, Resource, Redirect, Host, Login, OIDC, ID string
-		Loopback, BadPassword                                   bool
+		Loopback, BadPassword, LocalLogin                       bool
+		Style                                                   template.CSS
 	}{session.name, session.client, s.cfg.resource, session.redirect, target.Host,
-		s.cfg.issuerURL.Path + "/login", oidc, session.id, loopbackHost(target.Hostname()), badPassword})
+		s.cfg.issuerURL.Path + "/login", oidc, session.id, loopbackHost(target.Hostname()), badPassword,
+		len(s.cfg.password) > 0, template.CSS(loginCSS)})
 }
 
 func (s *server) findSession(w http.ResponseWriter, r *http.Request, id string) (browserSession, bool) {
@@ -106,6 +118,10 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	case "deny":
 		s.finishBrowser(w, r, session, "")
 	case "allow":
+		if len(s.cfg.password) == 0 {
+			oauthError(w, http.StatusUnauthorized, "access_denied")
+			return
+		}
 		if !s.throttle(w, r, "local-login", 6, 18) {
 			return
 		}
