@@ -62,11 +62,15 @@ func loadConfig(get func(string) string) (config, error) {
 	if cfg.upstream, err = serviceURL(value("UPSTREAM_URL", "http://127.0.0.1:3000/mcp"), false); err != nil {
 		return cfg, errors.New("UPSTREAM_URL must be a canonical HTTP or HTTPS URL")
 	}
-	if cost, err := bcrypt.Cost(cfg.password); err != nil || cost < 12 || cost > 16 || !bcryptHash.Match(cfg.password) {
-		return cfg, errors.New("ADMIN_PASSWORD_HASH must be a bcrypt hash with cost 12 through 16")
-	}
-	if len(cfg.username) > 128 || strings.ContainsFunc(cfg.username, unicode.IsControl) {
-		return cfg, errors.New("ADMIN_USERNAME is invalid")
+	// Local credentials are an explicit legacy opt-in, not a requirement
+	// when an external OAuth identity provider is configured.
+	if len(cfg.password) > 0 {
+		if cost, err := bcrypt.Cost(cfg.password); err != nil || cost < 12 || cost > 16 || !bcryptHash.Match(cfg.password) {
+			return cfg, errors.New("ADMIN_PASSWORD_HASH must be a bcrypt hash with cost 12 through 16")
+		}
+		if len(cfg.username) > 128 || strings.ContainsFunc(cfg.username, unicode.IsControl) {
+			return cfg, errors.New("ADMIN_USERNAME is invalid")
+		}
 	}
 	if token := get("STATIC_BEARER_TOKEN"); token != "" {
 		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) {
@@ -133,6 +137,9 @@ func loadConfig(get func(string) string) (config, error) {
 		if _, err := serviceURL(cfg.oidcIssuer, true); err != nil || cfg.oidcID == "" || cfg.oidcSecret == "" || allowed == 0 {
 			return cfg, errors.New("OIDC requires an HTTPS issuer, a client ID and secret, and allowed subjects or verified emails")
 		}
+	}
+	if len(cfg.password) == 0 && cfg.oidcIssuer == "" {
+		return cfg, errors.New("configure an OAuth identity provider or explicitly enable local login")
 	}
 	routes := []string{"/healthz", "/readyz", metadataPath(cfg.resourceURL), "/.well-known/oauth-authorization-server" + cfg.issuerURL.Path}
 	if len(cfg.grantStatusDigest) > 0 {

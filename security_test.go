@@ -164,6 +164,16 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.oidcSubjects).To(BeEmpty())
 		Expect(cfg.oidcEmails).To(Equal(map[string]bool{"owner@example.test": true, "other@example.test": true}))
+		delete(env, "ADMIN_PASSWORD_HASH")
+		cfg, err = loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.password).To(BeEmpty())
+		delete(env, "OIDC_ISSUER_URL")
+		delete(env, "OIDC_CLIENT_ID")
+		delete(env, "OIDC_CLIENT_SECRET")
+		delete(env, "OIDC_ALLOWED_EMAILS")
+		_, err = loadConfig(lookup(env))
+		Expect(err).To(MatchError(ContainSubstring("configure an OAuth identity provider")))
 	})
 
 	It("validates metadata fields and cache freshness without accepting malformed or ambiguous JSON", func() {
