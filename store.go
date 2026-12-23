@@ -109,6 +109,9 @@ func (db *store) migrate(ctx context.Context) error {
 				}
 			}
 		}
+		if !migrator.HasColumn(&tokenFamily{}, "MaxExpiresAt") {
+			return migrator.AddColumn(&tokenFamily{}, "MaxExpiresAt")
+		}
 		return nil
 	})
 }
@@ -200,7 +203,7 @@ func (db *store) finishSession(ctx context.Context, s browserSession, subject, c
 	})
 }
 
-func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, redirect, proof string) (tokenPair, error) {
+func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, redirect, proof string, policy refreshPolicy) (tokenPair, error) {
 	var pair tokenPair
 	var reused bool
 	err := db.transaction(ctx, func(tx *gorm.DB) error {
@@ -222,11 +225,15 @@ func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, red
 			reused = true
 			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Update("revoked", true).Error
 		}
-		expiry := now.Add(15 * time.Minute)
+		family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource, Subject: grant.Subject,
+			ExpiresAt: now.Add(15 * time.Minute)}
 		if grant.Refresh {
-			expiry = now.Add(30 * 24 * time.Hour)
+			family.ExpiresAt = now.Add(policy.idle)
+			if policy.sliding {
+				maximum := now.Add(policy.maximum)
+				family.MaxExpiresAt = &maximum
+			}
 		}
-		family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource, Subject: grant.Subject, ExpiresAt: expiry}
 		if err := tx.Create(&family).Error; err != nil {
 			return err
 		}
@@ -260,7 +267,7 @@ func issueTokens(tx *gorm.DB, family tokenFamily, refresh bool, now time.Time) (
 	return pair, nil
 }
 
-func (db *store) rotate(ctx context.Context, token, id, issuer, resource string) (tokenPair, error) {
+func (db *store) rotate(ctx context.Context, token, id, issuer, resource string, policy refreshPolicy) (tokenPair, error) {
 	var pair tokenPair
 	var reused bool
 	err := db.transaction(ctx, func(tx *gorm.DB) error {
@@ -281,6 +288,10 @@ func (db *store) rotate(ctx context.Context, token, id, issuer, resource string)
 		if err != nil {
 			return err
 		}
+		now = time.Now()
+		if !family.ExpiresAt.After(now) {
+			return errGrant
+		}
 
 		// Read again after locking the family to see the previous rotation's result.
 		if err := tx.Take(&row).Error; err != nil {
@@ -292,6 +303,18 @@ func (db *store) rotate(ctx context.Context, token, id, issuer, resource string)
 		}
 		if err := tx.Model(&row).Update("used", true).Error; err != nil {
 			return err
+		}
+		if policy.sliding && family.MaxExpiresAt != nil {
+			expiry := now.Add(policy.idle)
+			if expiry.After(*family.MaxExpiresAt) {
+				expiry = *family.MaxExpiresAt
+			}
+			if expiry.After(family.ExpiresAt) {
+				if err := tx.Model(&family).Update("expires_at", expiry).Error; err != nil {
+					return err
+				}
+				family.ExpiresAt = expiry
+			}
 		}
 		pair, err = issueTokens(tx, family, true, now)
 		return err
@@ -315,18 +338,28 @@ func (db *store) revoke(ctx context.Context, token, id, issuer, resource string)
 			return err
 		}
 		access := accessToken{TokenHash: hash}
-		err = tx.InnerJoins("Family", tx.Where(binding)).Take(&access).Error
+		// Lock the family before deleting an access token, matching the cleanup lock order.
+		familyLock := clause.Locking{Strength: "UPDATE", Table: clause.Table{Name: "Family"}}
+		err = tx.Clauses(familyLock).InnerJoins("Family", tx.Where(binding)).Take(&access).Error
 		if errors.Is(err, errMissing) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		return tx.Delete(&access).Error
+		if err := tx.Delete(&access).Error; err != nil {
+			return err
+		}
+		// An access-only grant has no credential left after revocation.
+		err = tx.Select("token_hash").Where(map[string]any{"family": access.FamilyID}).Take(&refreshToken{}).Error
+		if errors.Is(err, errMissing) {
+			return tx.Model(&tokenFamily{ID: access.FamilyID}).Update("revoked", true).Error
+		}
+		return err
 	})
 }
 
-func (db *store) validAccess(ctx context.Context, token, issuer, resource string) (bool, error) {
+func (db *store) accessGrant(ctx context.Context, token, issuer, resource string) (tokenFamily, error) {
 	now := time.Now()
 	tx := db.orm.WithContext(ctx)
 	access := accessToken{TokenHash: digest(token)}
@@ -337,9 +370,19 @@ func (db *store) validAccess(ctx context.Context, token, issuer, resource string
 		clause.Gt{Column: clause.Column{Table: clause.CurrentTable, Name: "expires_at"}, Value: now},
 	).Take(&access).Error
 	if errors.Is(err, errMissing) {
-		return false, nil
+		return tokenFamily{}, nil
 	}
-	return err == nil, err
+	return access.Family, err
+}
+
+func (db *store) activeGrant(ctx context.Context, id, issuer, resource string) (tokenFamily, error) {
+	family := tokenFamily{ID: id}
+	err := db.orm.WithContext(ctx).Where(map[string]any{"issuer": issuer, "resource": resource, "revoked": false}).
+		Where(unexpired(time.Now())).Take(&family).Error
+	if errors.Is(err, errMissing) {
+		return tokenFamily{}, nil
+	}
+	return family, err
 }
 
 func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool, error) {

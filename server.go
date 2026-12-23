@@ -24,10 +24,12 @@ type server struct {
 	metadata *metadataClient
 	proxy    *httputil.ReverseProxy
 	oidcHTTP *http.Client
+	logger   *log.Logger
 }
 
 func newServer(cfg config, db *store) *server {
-	return &server{cfg: cfg, db: db, proxy: newProxy(cfg.upstream),
+	logger := log.Default()
+	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg.upstream, logger),
 		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient()}
 }
 
@@ -55,6 +57,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/readyz":
 		if method(w, r, "GET") && s.databaseReady(w, r) {
 			w.WriteHeader(http.StatusNoContent)
+		}
+	case grantStatusPath:
+		if len(s.cfg.grantStatusDigest) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if method(w, r, "POST") {
+			s.grantStatus(w, r)
 		}
 	case metadataPath(s.cfg.resourceURL):
 		if method(w, r, "GET") {
@@ -239,19 +249,23 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	token := bearer(r)
 	authorized := false
+	var identity upstreamIdentity
 	if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
 		if !s.databaseReady(w, r) {
 			return
 		}
 		authorized = true
+		identity.principal = "static"
 	} else if opaqueValue.MatchString(token) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		authorized, err = s.db.validAccess(ctx, token, s.cfg.issuer, s.cfg.resource)
+		family, err := s.db.accessGrant(ctx, token, s.cfg.issuer, s.cfg.resource)
 		cancel()
 		if err != nil {
 			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		authorized = family.ID != ""
+		identity = upstreamIdentity{principal: url.PathEscape(family.Subject), grantID: family.ID}
 	}
 	if !authorized {
 		challenge := `Bearer resource_metadata="` + s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + metadataPath(s.cfg.resourceURL) + `", scope="` + scope + `"`
@@ -284,10 +298,13 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(body))
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
+	if len(s.cfg.grantStatusDigest) > 0 {
+		r = r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity))
+	}
 	s.proxy.ServeHTTP(w, r)
 }
 
-func newProxy(upstream *url.URL) *httputil.ReverseProxy {
+func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport: &http.Transport{
 			DialContext:       (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -307,26 +324,41 @@ func newProxy(upstream *url.URL) *httputil.ReverseProxy {
 				case "Accept", "Accept-Encoding", "Content-Type", "Content-Encoding", "Last-Event-Id", "Origin":
 				default:
 					// Keep the Streamable HTTP protocol headers and their MCP extensions.
-					if !strings.HasPrefix(key, "Mcp-") {
+					if !strings.HasPrefix(key, "Mcp-") || strings.HasPrefix(key, "Mcp-Auth-") {
 						p.Out.Header.Del(key)
 					}
+				}
+			}
+			if identity, ok := p.In.Context().Value(identityContextKey{}).(upstreamIdentity); ok {
+				p.Out.Header.Set(principalHeader, identity.principal)
+				if identity.grantID != "" {
+					p.Out.Header.Set(grantHeader, identity.grantID)
 				}
 			}
 		},
 		ModifyResponse: func(r *http.Response) error {
 			if r.StatusCode == http.StatusSwitchingProtocols || (r.StatusCode >= 300 && r.StatusCode < 400 && r.Header.Get("Location") != "") {
-				return errors.New("upstream redirects and upgrades are not supported")
+				return errUpstreamRedirect
 			}
 			for _, key := range []string{"Set-Cookie", "Set-Cookie2", "Clear-Site-Data", "Alt-Svc", "Strict-Transport-Security", "Cache-Control", "Expires",
 				"Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"} {
 				r.Header.Del(key)
 				r.Trailer.Del(key)
 			}
+			for _, headers := range []http.Header{r.Header, r.Trailer} {
+				for key := range headers {
+					if strings.HasPrefix(key, "Mcp-Auth-") {
+						headers.Del(key)
+					}
+				}
+			}
 			return nil
 		},
-		// Keep reverse proxy diagnostics from including upstream or request URLs.
-		ErrorLog: log.New(io.Discard, "", 0),
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorLog: log.New(proxyDiagnostics{logger}, "", 0),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if !errors.Is(r.Context().Err(), context.Canceled) {
+				logger.Printf("MCP upstream request failed reason=%s", outboundReason(err))
+			}
 			http.Error(w, "MCP upstream unavailable", http.StatusBadGateway)
 		},
 	}

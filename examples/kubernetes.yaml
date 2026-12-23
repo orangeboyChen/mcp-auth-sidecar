@@ -52,6 +52,12 @@ spec:
                 secretKeyRef:
                   name: mcp-auth-sidecar
                   key: ADMIN_PASSWORD_HASH
+            - name: UPSTREAM_GRANT_STATUS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-auth-sidecar
+                  key: UPSTREAM_GRANT_STATUS_TOKEN
+                  optional: true
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532

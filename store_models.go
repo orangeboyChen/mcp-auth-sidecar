@@ -60,13 +60,14 @@ type authorizationCode struct {
 }
 
 type tokenFamily struct {
-	ID        string    `gorm:"primaryKey"`
-	ClientID  string    `gorm:"not null"`
-	Issuer    string    `gorm:"not null"`
-	Resource  string    `gorm:"not null"`
-	Subject   string    `gorm:"not null"`
-	Revoked   bool      `gorm:"not null"`
-	ExpiresAt time.Time `gorm:"not null;index:token_families_expiry"`
+	ID           string    `gorm:"primaryKey"`
+	ClientID     string    `gorm:"not null"`
+	Issuer       string    `gorm:"not null"`
+	Resource     string    `gorm:"not null"`
+	Subject      string    `gorm:"not null"`
+	Revoked      bool      `gorm:"not null"`
+	ExpiresAt    time.Time `gorm:"not null;index:token_families_expiry"`
+	MaxExpiresAt *time.Time
 }
 
 type accessToken struct {

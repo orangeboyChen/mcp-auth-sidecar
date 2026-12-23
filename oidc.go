@@ -150,5 +150,5 @@ func (s *server) finishOIDC(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusUnauthorized, "access_denied")
 		return
 	}
-	s.finishBrowser(w, r, session, "oidc:"+claims.Subject)
+	s.finishBrowser(w, r, session, "oidc:"+s.cfg.oidcIssuer+"\n"+claims.Subject)
 }

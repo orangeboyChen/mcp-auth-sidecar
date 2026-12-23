@@ -43,6 +43,8 @@ var _ = Describe("defensive configuration and URL policy", func() {
 			{"ADMIN_USERNAME", "admin\nforged"}, {"STATIC_BEARER_TOKEN", "short"}, {"STATIC_BEARER_TOKEN", strings.Repeat(" ", 32)},
 			{"MAX_REQUEST_BYTES", "invalid"}, {"MAX_REQUEST_BYTES", "0"}, {"MAX_REQUEST_BYTES", "70000000"},
 			{"ENABLE_DCR", "maybe"}, {"CIMD_TRUSTED_CIDRS", "198.18.0.0/99"}, {"CIMD_TRUSTED_CIDRS", "0.0.0.0/0"},
+			{"UPSTREAM_GRANT_STATUS_TOKEN", "short"}, {"REFRESH_TOKEN_TTL", "500ms"},
+			{"REFRESH_TOKEN_SLIDING", "maybe"}, {"REFRESH_TOKEN_MAX_LIFETIME", "invalid"},
 			{"CIMD_TRUSTED_CIDRS", "::ffff:198.18.0.0/112"}, {"OIDC_ISSUER_URL", "https://oidc.example.test"},
 			{"OIDC_ALLOWED_SUBJECTS", "user-a,,user-b"},
 		} {
@@ -72,6 +74,14 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(cfg.maxBody).To(Equal(int64(900)))
 		Expect(cfg.username).To(Equal("operator"))
 		Expect(cfg.listen).To(Equal("127.0.0.1:7070"))
+		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureStatic
+		_, err = loadConfig(lookup(env))
+		Expect(err).To(MatchError(ContainSubstring("independent Bearer credential")))
+		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureGrantStatus
+		env["REFRESH_TOKEN_SLIDING"], env["REFRESH_TOKEN_MAX_LIFETIME"] = "true", "1h"
+		_, err = loadConfig(lookup(env))
+		Expect(err).To(MatchError(ContainSubstring("REFRESH_TOKEN_MAX_LIFETIME")))
+		delete(env, "REFRESH_TOKEN_MAX_LIFETIME")
 		env["RESOURCE_URL"] = "https://example.test/"
 		cfg, err = loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())

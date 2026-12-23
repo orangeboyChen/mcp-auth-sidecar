@@ -155,6 +155,9 @@ var _ = Describe("optional OIDC login", func() {
 		Expect(code).NotTo(BeEmpty())
 		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(clientID, verifier, code)))
 		Expect(pair.Refresh).NotTo(BeEmpty())
+		family, err := db.accessGrant(ctx, pair.Access, cfg.issuer, cfg.resource)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(family.Subject).To(Equal("oidc:" + issuer + "\nallowed-sub"))
 		Expect(callback("good-code", state, issuer).StatusCode).To(Equal(400))
 
 		mode.Store("outage")

@@ -15,7 +15,7 @@ The sidecar authenticates each MCP POST, GET, and DELETE. It preserves JSON-RPC 
 
 ## Configure
 
-Use environment variables for the binary and container. Supply a dedicated PostgreSQL database or schema with privileges to create and use the sidecar's tables and indexes. The sidecar uses GORM for all database access. At startup, replicas lock a PostgreSQL row while creating any missing tables. Sidecar replicas should use the same database, public URLs, and credentials.
+Use environment variables for the binary and container. Supply a dedicated PostgreSQL database or schema with privileges to create and migrate the sidecar's tables and indexes. The sidecar uses GORM for all database access. At startup, replicas serialize schema changes with a PostgreSQL row lock. Sidecar replicas should use the same database, public URLs, credentials, and refresh policy.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -29,6 +29,10 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `ENABLE_DCR` | `true` | Advertise and accept RFC 7591 dynamic client registration. Turn this off after registration if all clients already have a client ID. |
 | `MAX_REQUEST_BYTES` | `8388608` | Maximum inbound MCP request body, up to 64 MiB. |
 | `STATIC_BEARER_TOKEN` | Disabled | Independent static credential for trusted clients that can set an Authorization header. Supply a randomly generated, URL-safe value of at least 32 characters. |
+| `UPSTREAM_GRANT_STATUS_TOKEN` | Disabled | Enables trusted upstream identity headers and authenticates the grant status endpoint. Use an independent, randomly generated Bearer credential of at least 32 characters. |
+| `REFRESH_TOKEN_TTL` | `720h` | Grant lifetime in fixed mode or idle window in sliding mode. Use a Go duration of at least one second. |
+| `REFRESH_TOKEN_SLIDING` | `false` | Allow a successful refresh rotation to extend the grant idle window. |
+| `REFRESH_TOKEN_MAX_LIFETIME` | `4320h` | Absolute lifetime for grants issued in sliding mode. It must be at least as long as the idle window. |
 | `CIMD_TRUSTED_CIDRS` | Empty | Comma-separated CIDRs for trusted private or synthetic CIMD destination addresses, such as a controlled Fake-IP range. |
 | `OIDC_ISSUER_URL` | Disabled | Optional OIDC provider's exact HTTPS issuer. |
 | `OIDC_CLIENT_ID` | Required with OIDC | Client ID issued by the OIDC provider to the sidecar. |
@@ -71,6 +75,10 @@ For an OAuth-capable MCP client, enter the public `RESOURCE_URL` as its Streamab
 
 All OAuth clients share the single `mcp:access` scope. It grants access to the operations exposed by the MCP server. A client can use the RFC 7009 revocation endpoint to revoke an access token or its refresh token family.
 
+### Refresh lifetime
+
+In fixed mode, a refresh grant expires `REFRESH_TOKEN_TTL` after issuance. With sliding enabled, each successful refresh rotation can move the idle deadline forward by up to `REFRESH_TOKEN_TTL`, capped by the absolute deadline stored when the grant was issued. Existing fixed grants keep their original deadlines. A refresh request that presents an expired, revoked, or previously rotated token cannot extend a grant. The absolute deadline still requires a new authorization after it passes.
+
 ### OIDC login
 
 Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, including any issuer path. The provider must advertise PKCE S256 and HTTPS authorization, token, and JWKS endpoints. Set the four OIDC environment variables and allow only the provider's immutable subject IDs. The sidecar verifies the ID token signature, issuer, expiry, nonce, and subject. It requires the OIDC client ID as the sole audience and validates the authorized party claim when present. Local password login remains available during an OIDC outage.
@@ -79,12 +87,30 @@ Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, 
 
 Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `openssl rand -hex 32`. Configure the trusted client to send `Authorization: Bearer <configured-secret>` to `RESOURCE_URL`. This credential is independent of OAuth and grants access to the same resource. Rotate it by updating the secret and restarting or replacing the sidecar replicas. To disable static authentication, remove the variable and roll out the change.
 
+## Upstream identity and event subscriptions
+
+Set `UPSTREAM_GRANT_STATUS_TOKEN` on the sidecar and give that same independent secret to the upstream backend for status checks. Enable this feature only when the upstream accepts traffic exclusively from the sidecar. Use Pod loopback in a sidecar deployment or restrict the upstream with network controls in a standalone deployment. When possible, route the grant status endpoint only on that private network.
+
+On authenticated MCP requests, the sidecar sets `Mcp-Auth-Principal` to a percent-encoded opaque principal and `Mcp-Auth-Grant-Id` to an opaque OAuth grant identifier. The grant ID remains stable through refresh rotation and changes on new authorization. Namespace principals by the configured sidecar issuer if an upstream serves several sidecars. New OIDC principals also include the provider issuer. Static Bearer requests carry the principal `static` and have no grant ID. Treat caller-supplied identity headers as untrusted. The proxy strips the entire `Mcp-Auth-*` request namespace before setting either header.
+
+Persist both header values with an OAuth-backed event subscription. Before delivering an event, check the grant using the upstream credential. A Kubernetes upstream can call the sidecar on `http://127.0.0.1:8080` inside the Pod.
+
+```http
+POST /_sidecar/grant-status HTTP/1.1
+Authorization: Bearer <upstream-grant-status-token>
+Content-Type: application/json
+
+{"grant_id":"<stored-grant-id>"}
+```
+
+An active grant returns `active: true`, the same `principal`, and `expires_at` in UTC. Expired, revoked, and unknown grants return `{"active":false}`. Deliver events only after an active response with the stored principal. Suspend delivery on a failed check or database outage. Revoking a refresh token revokes its grant. Revoking an access token ends an access-only grant, while a grant with refresh capability remains active until grant revocation or expiry. The sidecar exposes current state through the query endpoint. Subscription storage and delivery remain with the upstream.
+
 ## Security model
 
 - Terminate HTTPS at a trusted proxy and keep port 8080 private. Public endpoint URLs come from configuration, and browser session cookies are always Secure, HttpOnly, SameSite=Lax, and host-only. Forwarded headers have no influence on issuer, client identity, or rate limiting.
 - MCP requests accept no browser Origin header or one matching the public resource origin. Login forms check the issuer origin when present and bind each consent request to the browser cookie. Numeric loopback redirect addresses may vary their port per RFC 8252. HTTPS and localhost hostnames use exact matching.
 - CIMD fetches require HTTPS and a valid certificate. The sidecar validates every DNS answer, connects to an approved numeric address with TLS verification for the original host, and refuses redirects. Loopback, link-local, special-use ranges, and cloud metadata addresses are blocked. Explicitly trusted CIDRs permit configured private, carrier-grade NAT, or benchmark ranges. The administrator-configured upstream has a separate transport and policy.
-- Client secrets, OAuth codes, browser keys, and tokens are stored as digests. Authorization codes live for two minutes, consent sessions for ten minutes, and access tokens for up to fifteen minutes. Refresh grants have a maximum thirty-day lifetime and rotate at each use. A valid authorization-code or refresh-token replay revokes the related token family. PostgreSQL expires and cleans up old state.
+- Client secrets, OAuth codes, browser keys, and tokens are stored as digests. Authorization codes live for two minutes, consent sessions for ten minutes, and access tokens for up to fifteen minutes. Refresh tokens rotate at each use. A valid authorization-code or refresh-token replay revokes the related token family. PostgreSQL expires and cleans up old state.
 - Outbound MCP requests carry protocol and representation headers. The sidecar removes Authorization, Cookie, proxy identity headers, and request trailers. Upstream cookies, upgrades, and HTTP redirects are blocked. Protect the upstream from direct access at deployment.
 - Local login and OAuth enrollment use shared database rate limits. The connection peer is the per-peer key, so clients behind one ingress can share a bucket. Authorization and readiness fail closed when PostgreSQL is unavailable. Already-open streams retain the authorization granted at their start. Configure ingress logs to omit credential headers and authorization query parameters.
 
@@ -94,13 +120,13 @@ Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `op
 | --- | --- |
 | `401 Unauthorized` or a discovery loop | Read the challenge's `resource_metadata` URL and confirm that both metadata endpoints are reachable over HTTPS. Use the current access token and the same resource where it was issued. |
 | `invalid_target` | Send the advertised public resource in the authorization, code exchange, and refresh requests. Check host, path, port, and trailing slash. |
-| `invalid_client` or missing registration | Check CIMD HTTPS reachability, the document's exact ID, JSON, and the DNS policy. Registration using DCR requires `ENABLE_DCR=true`. |
+| `invalid_client` or missing registration | Check the sidecar log's `reason` for CIMD DNS, address policy, TLS, timeout, response, and metadata failures. Registration using DCR requires `ENABLE_DCR=true`. |
 | Redirect rejected | Match the registered redirect URI, including its path and query. Use HTTPS or an HTTP loopback callback. |
 | `invalid_grant` | Check the PKCE verifier, expiration, and client binding. Start a fresh authorization after replay or revocation. Refresh clients should serialize rotation. |
 | Local login returns `429` | Wait for `Retry-After`. Traffic arriving via one ingress may share a rate limit. |
 | OIDC login returns `503` | Check discovery, HTTPS and certificate trust, and S256 support. Local login continues to work if the database is reachable. |
 | `/readyz` returns `503` | Check database reachability, TLS settings, user permissions, and database availability. `/healthz` only checks that the process serves HTTP. |
-| MCP requests return `502` or SSE stalls | Check the private upstream URL and listener, disable response buffering at the ingress, and allow long-lived client streams. The upstream has 30 seconds to send response headers. |
+| MCP requests return `502` or SSE stalls | Check the sidecar log's upstream failure category, the private listener, and ingress response buffering. The upstream has 30 seconds to send response headers. Diagnostic logs omit URLs, credentials, and payloads. |
 
 ## Develop
 

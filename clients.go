@@ -59,13 +59,15 @@ func newMetadataClient(trusted []netip.Prefix, resolver ipResolver) *metadataCli
 			if err != nil {
 				return nil, err
 			}
+			var dialFailure error
 			for _, ip := range ips {
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 				if err == nil {
 					return conn, nil
 				}
+				dialFailure = err
 			}
-			return nil, errClient
+			return nil, cimdFailure(outboundReason(dialFailure))
 		},
 	}
 	var policy []string
@@ -99,23 +101,30 @@ var (
 func approvedAddresses(ctx context.Context, resolver ipResolver, trusted []netip.Prefix, host string) ([]netip.Addr, error) {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") || len(host) == 0 {
-		return nil, errClient
+		return nil, cimdFailure("address_blocked")
 	}
 	ip, err := netip.ParseAddr(host)
 	ips := []netip.Addr{ip}
 	if err != nil {
 		if !strings.Contains(host, ".") {
-			return nil, errClient
+			return nil, cimdFailure("address_blocked")
 		}
 		// An absolute lookup prevents resolver search domains from adding local suffixes.
 		ips, err = resolver.LookupNetIP(ctx, "ip", host+".")
-		if err != nil || len(ips) == 0 || len(ips) > 32 {
-			return nil, errClient
+		if err != nil {
+			reason := outboundReason(err)
+			if reason == "timeout" || reason == "canceled" {
+				return nil, cimdFailure(reason)
+			}
+			return nil, cimdFailure("dns_lookup")
+		}
+		if len(ips) == 0 || len(ips) > 32 {
+			return nil, cimdFailure("dns_answers")
 		}
 	}
 	for i, ip := range ips {
 		if ip.Zone() != "" || !publicAddress(ip.Unmap(), trusted) {
-			return nil, errClient
+			return nil, cimdFailure("address_blocked")
 		}
 		ips[i] = ip.Unmap()
 	}
@@ -289,15 +298,24 @@ func (mc *metadataClient) discover(ctx context.Context, db *store, id string) (c
 	req.Header.Set("Accept", "application/json")
 	resp, err := mc.http.Do(req)
 	if err != nil {
-		return client{}, errClient
+		return client{}, cimdFailure(outboundReason(err))
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !jsonMediaType(resp.Header.Get("Content-Type")) {
-		return client{}, errClient
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return client{}, cimdFailure("redirect_refused")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return client{}, cimdFailure("http_status")
+	}
+	if !jsonMediaType(resp.Header.Get("Content-Type")) {
+		return client{}, cimdFailure("content_type")
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, documentLimit+1))
-	if err != nil || len(body) > documentLimit {
-		return client{}, errClient
+	if err != nil {
+		return client{}, cimdFailure(outboundReason(err))
+	}
+	if len(body) > documentLimit {
+		return client{}, cimdFailure("document_size")
 	}
 	c, err := decodeClient(body, id)
 	if err != nil {

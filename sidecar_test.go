@@ -224,6 +224,8 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 			Expect(r.Header.Get("X-Forwarded-Host")).To(BeEmpty())
 			Expect(r.Header.Get("Forwarded")).To(BeEmpty())
 			Expect(r.Header.Get("Proxy-Authorization")).To(BeEmpty())
+			Expect(r.Header.Get(principalHeader)).To(BeEmpty())
+			Expect(r.Header.Get(grantHeader)).To(BeEmpty())
 			Expect(r.Header.Get("Mcp-Protocol-Version")).To(Equal("2026-07-28"))
 			w.Header().Set("Set-Cookie", "upstream=value")
 			w.Header().Set("Mcp-Session-Id", "synthetic-session")
@@ -279,6 +281,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		response = request(h, "POST", ts.URL+"/mcp?flag=a%2Fb", "application/json", input,
 			"Authorization", bearer, "Cookie", "private=yes", "X-Forwarded-For", "192.0.2.5",
 			"X-Forwarded-Host", "elsewhere", "Forwarded", "host=elsewhere", "Proxy-Authorization", "Basic dGVzdA==",
+			principalHeader, "untrusted", grantHeader, randomValue(),
 			"Mcp-Protocol-Version", "2026-07-28")
 		Expect(response.Header.Get("Mcp-Session-Id")).To(Equal("synthetic-session"))
 		Expect(response.Header.Get("Set-Cookie")).To(BeEmpty())
@@ -460,19 +463,19 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 			Expect(bodyOf(response)).To(ContainSubstring(tt.message))
 		}
 		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
-		valid, err := db.validAccess(ctx, pair.Access, cfg.issuer, cfg.resource)
+		valid, err := db.accessGrant(ctx, pair.Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valid).To(BeTrue())
+		Expect(valid.ID).NotTo(BeEmpty())
 		for _, binding := range [][2]string{{cfg.issuer, "https://elsewhere.test/mcp"}, {"https://elsewhere.test", cfg.resource}} {
-			valid, err := db.validAccess(ctx, pair.Access, binding[0], binding[1])
+			valid, err := db.accessGrant(ctx, pair.Access, binding[0], binding[1])
 			Expect(err).NotTo(HaveOccurred())
-			Expect(valid).To(BeFalse())
+			Expect(valid.ID).To(BeEmpty())
 		}
 		response := post(h, ts.URL, "/auth/token", exchangeFields(id, randomValue(), code))
 		Expect(bodyOf(response)).To(ContainSubstring("invalid_grant"))
-		valid, err = db.validAccess(ctx, pair.Access, cfg.issuer, cfg.resource)
+		valid, err = db.accessGrant(ctx, pair.Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valid).To(BeTrue())
+		Expect(valid.ID).NotTo(BeEmpty())
 		response = post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code))
 		Expect(response.StatusCode).To(Equal(400))
 		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access).StatusCode).To(Equal(401))
@@ -561,25 +564,27 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		var pairs [2]tokenPair
 		for i, db := range replicas {
 			wg.Go(func() {
-				pairs[i], failures[i] = db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, fixtureRedirect, challenge("proof"))
+				pairs[i], failures[i] = db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, fixtureRedirect, challenge("proof"), cfg.refresh)
 			})
 		}
 		wg.Wait()
 		Expect(failures).To(ConsistOf(nil, MatchError(errGrant)))
 		access := pairs[0].Access + pairs[1].Access
-		valid, err := replicas[0].validAccess(ctx, access, cfg.issuer, cfg.resource)
+		valid, err := replicas[0].accessGrant(ctx, access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valid).To(BeFalse())
-		initial, err := replicas[0].redeemCode(ctx, makeCode(), "fixture", cfg.issuer, cfg.resource, fixtureRedirect, challenge("proof"))
+		Expect(valid.ID).To(BeEmpty())
+		initial, err := replicas[0].redeemCode(ctx, makeCode(), "fixture", cfg.issuer, cfg.resource, fixtureRedirect, challenge("proof"), cfg.refresh)
 		Expect(err).NotTo(HaveOccurred())
 		for i, db := range replicas {
-			wg.Go(func() { pairs[i], failures[i] = db.rotate(ctx, initial.Refresh, "fixture", cfg.issuer, cfg.resource) })
+			wg.Go(func() {
+				pairs[i], failures[i] = db.rotate(ctx, initial.Refresh, "fixture", cfg.issuer, cfg.resource, cfg.refresh)
+			})
 		}
 		wg.Wait()
 		Expect(failures).To(ConsistOf(nil, MatchError(errGrant)))
-		valid, err = replicas[1].validAccess(ctx, pairs[0].Access+pairs[1].Access, cfg.issuer, cfg.resource)
+		valid, err = replicas[1].accessGrant(ctx, pairs[0].Access+pairs[1].Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valid).To(BeFalse())
+		Expect(valid.ID).To(BeEmpty())
 	})
 
 	It("expires authorization grants and cleans up persisted state", func() {
@@ -590,21 +595,21 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
 		Expect(db.finishSession(ctx, session, "local:admin", randomValue())).To(MatchError(errMissing))
 		Expect(expireRows(ctx, db, &authorizationCode{}, nil)).To(Succeed())
-		_, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"))
+		_, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"), cfg.refresh)
 		Expect(err).To(MatchError(errGrant))
 
 		Expect(db.startSession(ctx, session)).To(Succeed())
 		code = randomValue()
 		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
-		pair, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"))
+		pair, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"), cfg.refresh)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(expireRows(ctx, db, &accessToken{}, nil)).To(Succeed())
-		valid, err := db.validAccess(ctx, pair.Access, cfg.issuer, cfg.resource)
+		valid, err := db.accessGrant(ctx, pair.Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valid).To(BeFalse())
+		Expect(valid.ID).To(BeEmpty())
 		Expect(expireRows(ctx, db, &tokenFamily{}, nil)).To(Succeed())
 		Expect(expireRows(ctx, db, &authorizationCode{}, nil)).To(Succeed())
-		_, err = db.rotate(ctx, pair.Refresh, "fixture", cfg.issuer, cfg.resource)
+		_, err = db.rotate(ctx, pair.Refresh, "fixture", cfg.issuer, cfg.resource, cfg.refresh)
 		Expect(err).To(MatchError(errGrant))
 		Expect(db.cleanup(ctx)).To(Succeed())
 		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &accessToken{}, &refreshToken{}} {

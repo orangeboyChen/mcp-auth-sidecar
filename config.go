@@ -7,6 +7,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
@@ -19,11 +20,18 @@ type config struct {
 	issuerURL, resourceURL, upstream             *url.URL
 	password                                     []byte
 	staticDigest                                 []byte
+	grantStatusDigest                            []byte
+	refresh                                      refreshPolicy
 	maxBody                                      int64
 	dcr                                          bool
 	trusted                                      []netip.Prefix
 	oidcIssuer, oidcID, oidcSecret               string
 	oidcSubjects                                 map[string]bool
+}
+
+type refreshPolicy struct {
+	idle, maximum time.Duration
+	sliding       bool
 }
 
 func loadConfig(get func(string) string) (config, error) {
@@ -65,6 +73,24 @@ func loadConfig(get func(string) string) (config, error) {
 		}
 		cfg.staticDigest = digestBytes(token)
 	}
+	if token := get("UPSTREAM_GRANT_STATUS_TOKEN"); token != "" {
+		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) || equalSecret(token, get("STATIC_BEARER_TOKEN")) {
+			return cfg, errors.New("UPSTREAM_GRANT_STATUS_TOKEN must be an independent Bearer credential of 32 through 512 characters")
+		}
+		cfg.grantStatusDigest = digestBytes(token)
+	}
+	cfg.refresh.idle, err = time.ParseDuration(value("REFRESH_TOKEN_TTL", "720h"))
+	if err != nil || cfg.refresh.idle < time.Second {
+		return cfg, errors.New("REFRESH_TOKEN_TTL must be a duration of at least one second")
+	}
+	cfg.refresh.sliding, err = strconv.ParseBool(value("REFRESH_TOKEN_SLIDING", "false"))
+	if err != nil {
+		return cfg, errors.New("REFRESH_TOKEN_SLIDING must be a boolean")
+	}
+	cfg.refresh.maximum, err = time.ParseDuration(value("REFRESH_TOKEN_MAX_LIFETIME", "4320h"))
+	if err != nil || cfg.refresh.maximum < time.Second || (cfg.refresh.sliding && cfg.refresh.maximum < cfg.refresh.idle) {
+		return cfg, errors.New("REFRESH_TOKEN_MAX_LIFETIME must be a positive duration at least as long as REFRESH_TOKEN_TTL when sliding is enabled")
+	}
 	cfg.maxBody, err = strconv.ParseInt(value("MAX_REQUEST_BYTES", "8388608"), 10, 64)
 	if err != nil || cfg.maxBody < 1 || cfg.maxBody > 64<<20 {
 		return cfg, errors.New("MAX_REQUEST_BYTES must be between 1 and 67108864")
@@ -97,6 +123,9 @@ func loadConfig(get func(string) string) (config, error) {
 		}
 	}
 	routes := []string{"/healthz", "/readyz", metadataPath(cfg.resourceURL), "/.well-known/oauth-authorization-server" + cfg.issuerURL.Path}
+	if len(cfg.grantStatusDigest) > 0 {
+		routes = append(routes, grantStatusPath)
+	}
 	for _, endpoint := range []string{"/authorize", "/token", "/register", "/revoke", "/login", "/oidc/start", "/oidc/callback"} {
 		routes = append(routes, cfg.issuerURL.Path+endpoint)
 	}

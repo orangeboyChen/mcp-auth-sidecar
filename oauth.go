@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -102,6 +103,13 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		c, err = s.db.client(r.Context(), id)
 	} else {
 		c, err = s.metadata.discover(r.Context(), s.db, id)
+		if err != nil && !errors.Is(r.Context().Err(), context.Canceled) {
+			reason := "storage"
+			if errors.Is(err, errClient) {
+				reason = outboundReason(err)
+			}
+			s.logger.Printf("CIMD discovery failed reason=%s", reason)
+		}
 	}
 	switch {
 	case errors.Is(err, errClient), errors.Is(err, errMissing):
@@ -190,13 +198,13 @@ func (s *server) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pair, err = s.db.redeemCode(r.Context(), f.Get("code"), id, s.cfg.issuer, s.cfg.resource,
-			f.Get("redirect_uri"), challenge(f.Get("code_verifier")))
+			f.Get("redirect_uri"), challenge(f.Get("code_verifier")), s.cfg.refresh)
 	case "refresh_token":
 		if !opaqueValue.MatchString(f.Get("refresh_token")) {
 			err = errGrant
 			break
 		}
-		pair, err = s.db.rotate(r.Context(), f.Get("refresh_token"), id, s.cfg.issuer, s.cfg.resource)
+		pair, err = s.db.rotate(r.Context(), f.Get("refresh_token"), id, s.cfg.issuer, s.cfg.resource, s.cfg.refresh)
 	default:
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type")
 		return
