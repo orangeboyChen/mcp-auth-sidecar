@@ -1,0 +1,176 @@
+package main
+
+import (
+	"errors"
+	"net/netip"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+const scope = "mcp:access"
+
+type config struct {
+	listen, database, issuer, resource, username string
+	issuerURL, resourceURL, upstream             *url.URL
+	password                                     []byte
+	staticDigest                                 []byte
+	grantStatusDigest                            []byte
+	refresh                                      refreshPolicy
+	maxBody                                      int64
+	dcr                                          bool
+	trusted                                      []netip.Prefix
+	oidcIssuer, oidcID, oidcSecret               string
+	oidcSubjects                                 map[string]bool
+}
+
+type refreshPolicy struct {
+	idle, maximum time.Duration
+	sliding       bool
+}
+
+func loadConfig(get func(string) string) (config, error) {
+	value := func(key, fallback string) string {
+		if s := get(key); s != "" {
+			return s
+		}
+		return fallback
+	}
+	cfg := config{
+		listen: value("LISTEN_ADDR", ":8080"), database: get("DATABASE_URL"),
+		issuer: get("ISSUER_URL"), resource: get("RESOURCE_URL"),
+		username: value("ADMIN_USERNAME", "admin"), password: []byte(get("ADMIN_PASSWORD_HASH")),
+		oidcIssuer: get("OIDC_ISSUER_URL"), oidcID: get("OIDC_CLIENT_ID"), oidcSecret: get("OIDC_CLIENT_SECRET"),
+		oidcSubjects: map[string]bool{},
+	}
+	if cfg.database == "" {
+		return cfg, errors.New("DATABASE_URL is required")
+	}
+	var err error
+	if cfg.issuerURL, err = serviceURL(cfg.issuer, true); err != nil || strings.HasSuffix(cfg.issuer, "/") {
+		return cfg, errors.New("ISSUER_URL must be a canonical HTTPS URL without a trailing slash")
+	}
+	if cfg.resourceURL, err = serviceURL(cfg.resource, true); err != nil {
+		return cfg, errors.New("RESOURCE_URL must be a canonical HTTPS URL")
+	}
+	if cfg.upstream, err = serviceURL(value("UPSTREAM_URL", "http://127.0.0.1:3000/mcp"), false); err != nil {
+		return cfg, errors.New("UPSTREAM_URL must be a canonical HTTP or HTTPS URL")
+	}
+	if cost, err := bcrypt.Cost(cfg.password); err != nil || cost < 12 || cost > 16 || !bcryptHash.Match(cfg.password) {
+		return cfg, errors.New("ADMIN_PASSWORD_HASH must be a bcrypt hash with cost 12 through 16")
+	}
+	if len(cfg.username) > 128 || strings.ContainsFunc(cfg.username, unicode.IsControl) {
+		return cfg, errors.New("ADMIN_USERNAME is invalid")
+	}
+	if token := get("STATIC_BEARER_TOKEN"); token != "" {
+		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) {
+			return cfg, errors.New("STATIC_BEARER_TOKEN must contain 32 through 512 Bearer token characters")
+		}
+		cfg.staticDigest = digestBytes(token)
+	}
+	if token := get("UPSTREAM_GRANT_STATUS_TOKEN"); token != "" {
+		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) || equalSecret(token, get("STATIC_BEARER_TOKEN")) {
+			return cfg, errors.New("UPSTREAM_GRANT_STATUS_TOKEN must be an independent Bearer credential of 32 through 512 characters")
+		}
+		cfg.grantStatusDigest = digestBytes(token)
+	}
+	cfg.refresh.idle, err = time.ParseDuration(value("REFRESH_TOKEN_TTL", "720h"))
+	if err != nil || cfg.refresh.idle < time.Second {
+		return cfg, errors.New("REFRESH_TOKEN_TTL must be a duration of at least one second")
+	}
+	cfg.refresh.sliding, err = strconv.ParseBool(value("REFRESH_TOKEN_SLIDING", "false"))
+	if err != nil {
+		return cfg, errors.New("REFRESH_TOKEN_SLIDING must be a boolean")
+	}
+	cfg.refresh.maximum, err = time.ParseDuration(value("REFRESH_TOKEN_MAX_LIFETIME", "4320h"))
+	if err != nil || cfg.refresh.maximum < time.Second || (cfg.refresh.sliding && cfg.refresh.maximum < cfg.refresh.idle) {
+		return cfg, errors.New("REFRESH_TOKEN_MAX_LIFETIME must be a positive duration at least as long as REFRESH_TOKEN_TTL when sliding is enabled")
+	}
+	cfg.maxBody, err = strconv.ParseInt(value("MAX_REQUEST_BYTES", "8388608"), 10, 64)
+	if err != nil || cfg.maxBody < 1 || cfg.maxBody > 64<<20 {
+		return cfg, errors.New("MAX_REQUEST_BYTES must be between 1 and 67108864")
+	}
+	cfg.dcr, err = strconv.ParseBool(value("ENABLE_DCR", "true"))
+	if err != nil {
+		return cfg, errors.New("ENABLE_DCR must be a boolean")
+	}
+	if raw := get("CIMD_TRUSTED_CIDRS"); raw != "" {
+		for s := range strings.SplitSeq(raw, ",") {
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(s))
+			if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
+				return cfg, errors.New("CIMD_TRUSTED_CIDRS must contain IPv4 or IPv6 CIDRs")
+			}
+			cfg.trusted = append(cfg.trusted, prefix.Masked())
+		}
+	}
+	if raw := get("OIDC_ALLOWED_SUBJECTS"); raw != "" {
+		for s := range strings.SplitSeq(raw, ",") {
+			subject := strings.TrimSpace(s)
+			if subject == "" || len(subject) > 255 || strings.ContainsFunc(subject, unicode.IsControl) {
+				return cfg, errors.New("OIDC_ALLOWED_SUBJECTS contains an invalid subject")
+			}
+			cfg.oidcSubjects[subject] = true
+		}
+	}
+	if cfg.oidcIssuer != "" || cfg.oidcID != "" || cfg.oidcSecret != "" || len(cfg.oidcSubjects) > 0 {
+		if _, err := serviceURL(cfg.oidcIssuer, true); err != nil || cfg.oidcID == "" || cfg.oidcSecret == "" || len(cfg.oidcSubjects) == 0 {
+			return cfg, errors.New("OIDC requires an HTTPS issuer, a client ID and secret, and allowed subjects")
+		}
+	}
+	routes := []string{"/healthz", "/readyz", metadataPath(cfg.resourceURL), "/.well-known/oauth-authorization-server" + cfg.issuerURL.Path}
+	if len(cfg.grantStatusDigest) > 0 {
+		routes = append(routes, grantStatusPath)
+	}
+	for _, endpoint := range []string{"/authorize", "/token", "/register", "/revoke", "/login", "/oidc/start", "/oidc/callback"} {
+		routes = append(routes, cfg.issuerURL.Path+endpoint)
+	}
+	seen := map[string]bool{resourcePath(cfg.resourceURL): true}
+	for _, route := range routes {
+		if seen[route] {
+			return cfg, errors.New("configured URLs produce overlapping sidecar endpoints")
+		}
+		seen[route] = true
+	}
+
+	return cfg, nil
+}
+
+func serviceURL(raw string, httpsOnly bool) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || raw != u.String() || u.Hostname() == "" || u.User != nil || u.EscapedPath() != u.Path ||
+		u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(raw, "#%\\") ||
+		(u.Scheme != "https" && (httpsOnly || u.Scheme != "http")) ||
+		(httpsOnly && u.Host != strings.ToLower(u.Host)) || strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("invalid service URL")
+	}
+	if p := strings.TrimSuffix(u.Path, "/"); p != "" && (p == "/" || path.Clean(p) != p) {
+		return nil, errors.New("invalid service URL path")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+			return nil, errors.New("invalid service URL port")
+		}
+	}
+	return u, nil
+}
+
+func resourcePath(u *url.URL) string {
+	if u.Path == "" {
+		return "/"
+	}
+	return u.Path
+}
+
+func metadataPath(u *url.URL) string {
+	const prefix = "/.well-known/oauth-protected-resource"
+	if u.Path == "/" {
+		return prefix
+	}
+	return prefix + u.Path
+}

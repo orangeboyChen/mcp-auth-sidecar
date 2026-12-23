@@ -1,0 +1,8 @@
+.git
+.github
+.env*
+examples
+scripts
+*_test.go
+coverage.out
+mcp-auth-sidecar

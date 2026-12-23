@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize MCP access</title>
+</head>
+<body>
+<main>
+<h1>Authorize MCP access</h1>
+<p><strong>{{.Name}}</strong> is requesting access to <code>{{.Resource}}</code>.</p>
+<p>Client ID <code>{{.Client}}</code></p>
+<p>Redirect host <strong>{{.Host}}</strong></p>
+<p>Redirect URI <code>{{.Redirect}}</code></p>
+{{if .Loopback}}<p>Only continue if you started this request in the local client. Another application on this device can claim the redirect address.</p>{{end}}
+<p>Permission <code>mcp:access</code> grants access to the operations exposed by this MCP server.</p>
+{{if .BadPassword}}<p role="alert">The username or password was incorrect.</p>{{end}}
+<form method="post" action="{{.Login}}">
+<input type="hidden" name="session" value="{{.ID}}">
+<label>Username <input name="username" autocomplete="username" required></label>
+<label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+<button name="action" value="allow" type="submit">Sign in and authorize</button>
+</form>
+{{if .OIDC}}<form method="post" action="{{.OIDC}}">
+<input type="hidden" name="session" value="{{.ID}}">
+<button type="submit">Sign in with the identity provider and authorize</button>
+</form>{{end}}
+<form method="post" action="{{.Login}}">
+<input type="hidden" name="session" value="{{.ID}}">
+<button name="action" value="deny" type="submit">Deny access</button>
+</form>
+</main>
+</body>
+</html>

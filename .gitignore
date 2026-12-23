@@ -1,0 +1,5 @@
+/.env
+/coverage.out
+/mcp-auth-sidecar
+/__pycache__/
+__pycache__/
