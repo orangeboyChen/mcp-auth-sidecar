@@ -189,6 +189,54 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		}
 	})
 
+	It("negotiates only explicitly supported public CIMD capabilities", func() {
+		const id = "https://chatgpt.com/oauth/client.json"
+		const callback = "https://chatgpt.com/connector_platform_oauth_redirect"
+		// Snapshot of the public client document observed on 2026-12-23.
+		doc := `{"client_id":"https://chatgpt.com/oauth/client.json","client_uri":"https://chatgpt.com/","client_ip_ranges_uri":"https://openai.com/chatgpt-connectors-oauth.json","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"client_name":"ChatGPT","logo_uri":"https://persistent.oaistatic.com/sonic/misc/openai-logo.png","token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"],"token_endpoint_auth_signing_alg":"RS256","jwks_uri":"https://chatgpt.com/oauth/jwks.json"}`
+		c, err := decodeClient([]byte(doc), id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.method).To(Equal("none"))
+		Expect(c.refresh).To(BeTrue())
+		Expect(c.redirects).To(Equal([]string{callback}))
+		Expect(redirectMatches(c.redirects, callback)).To(BeTrue())
+		id2 := "https://generic.example.test/client.json"
+		for _, tt := range []struct {
+			fields         string
+			valid, refresh bool
+		}{
+			{`"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token","custom"],"response_types":["code","token"]`, true, true},
+			{`"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["private_key_jwt","none"],"grant_types":["authorization_code","custom"]`, true, false},
+			{`"token_endpoint_auth_methods_supported":["none"],"grant_types":["authorization_code"]`, true, false},
+			{`"token_endpoint_auth_method":"private_key_jwt"`, false, false},
+			{`"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["private_key_jwt"]`, false, false},
+			{`"token_endpoint_auth_method":"none","token_endpoint_auth_methods_supported":[]`, false, false},
+			{`"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":"none"`, false, false},
+			{`"token_endpoint_auth_method":"none","grant_types":["refresh_token","custom"]`, false, false},
+			{`"token_endpoint_auth_method":"none","response_types":["token"]`, false, false},
+		} {
+			body := fmt.Sprintf(`{"client_id":%q,"client_name":"Generic","redirect_uris":[%q],%s}`, id2, callback, tt.fields)
+			c, err := decodeClient([]byte(body), id2)
+			if tt.valid {
+				Expect(err).NotTo(HaveOccurred(), tt.fields)
+				Expect(c.method).To(Equal("none"))
+				Expect(c.refresh).To(Equal(tt.refresh))
+			} else {
+				Expect(err).To(MatchError(errClient), tt.fields)
+			}
+		}
+		// DCR must not gain new auth methods, response types or grant types.
+		for _, fields := range []string{
+			`"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none"]`,
+			`"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token","custom"]`,
+			`"token_endpoint_auth_method":"none","response_types":["code","token"]`,
+		} {
+			body := fmt.Sprintf(`{"client_name":"DCR","redirect_uris":[%q],%s}`, callback, fields)
+			_, err := decodeClient([]byte(body), "")
+			Expect(err).To(MatchError(errClient))
+		}
+	})
+
 	It("rejects unsafe CLI arguments and avoids hashing invalid password input", func(ctx SpecContext) {
 		var out strings.Builder
 		Expect(run(ctx, []string{"--wrong"}, lookup(nil), strings.NewReader(""), &out, nil)).To(MatchError(ContainSubstring("usage:")))
@@ -245,7 +293,7 @@ var _ = Describe("CIMD authorization with a synthetic metadata endpoint", func()
 			if r.URL.Path == "/wrong-id" {
 				id += "-mismatch"
 			}
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"Synthetic <metadata> client","redirect_uris":[%q],"grant_types":["authorization_code","refresh_token"]}`, id, fixtureRedirect)
+			_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"Synthetic <metadata> client","redirect_uris":[%q],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"]}`, id, fixtureRedirect)
 		}))
 		DeferCleanup(fixture.Close)
 		svc := newServer(cfg, db)
@@ -270,8 +318,23 @@ var _ = Describe("CIMD authorization with a synthetic metadata endpoint", func()
 		_ = startLogin(h, ts.URL, q)
 		Expect(hits.Load()).To(Equal(int32(1)))
 		code := approve(h, ts.URL, session).Query().Get("code")
-		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
+		exchange := exchangeFields(id, verifier, code)
+		exchange.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+		exchange.Set("client_assertion", "synthetic-unsupported-assertion")
+		rejected := post(h, ts.URL, "/auth/token", exchange)
+		Expect(rejected.StatusCode).To(Equal(401))
+		Expect(bodyOf(rejected)).To(ContainSubstring("invalid_client"))
+		exchange.Del("client_assertion")
+		exchange.Del("client_assertion_type")
+		pair := pairFrom(post(h, ts.URL, "/auth/token", exchange))
 		Expect(pair.Refresh).NotTo(BeEmpty())
+		unsupported := refreshFields(id, pair.Refresh)
+		unsupported.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+		rejected = post(h, ts.URL, "/auth/token", unsupported)
+		Expect(rejected.StatusCode).To(Equal(400))
+		Expect(bodyOf(rejected)).To(ContainSubstring("unsupported_grant_type"))
+		rotated := pairFrom(post(h, ts.URL, "/auth/token", refreshFields(id, pair.Refresh)))
+		Expect(rotated.Refresh).NotTo(Equal(pair.Refresh))
 		Expect(hits.Load()).To(Equal(int32(1)))
 		for _, path := range []string{"/wrong-id", "/wrong-type", "/huge", "/broken", "/redirect"} {
 			q.Set("client_id", "https://metadata.fixture.test"+path)

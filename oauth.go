@@ -130,6 +130,12 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) authenticateClient(w http.ResponseWriter, r *http.Request, form url.Values) (string, bool) {
+	// A supplied client assertion is an authentication attempt, not a
+	// public-client request. Reject it rather than silently ignoring it.
+	if form.Has("client_assertion") || form.Has("client_assertion_type") {
+		oauthError(w, http.StatusUnauthorized, "invalid_client")
+		return "", false
+	}
 	headers := r.Header.Values("Authorization")
 	id, secret := form.Get("client_id"), form.Get("client_secret")
 	method := "none"

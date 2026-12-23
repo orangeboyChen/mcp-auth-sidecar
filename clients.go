@@ -24,13 +24,14 @@ var errClient = errors.New("invalid client metadata")
 const documentLimit = 64 << 10
 
 type clientMetadata struct {
-	ID        string   `json:"client_id,omitempty"`
-	Name      string   `json:"client_name,omitempty"`
-	Redirects []string `json:"redirect_uris"`
-	Method    string   `json:"token_endpoint_auth_method,omitempty"`
-	Grants    []string `json:"grant_types,omitempty"`
-	Responses []string `json:"response_types,omitempty"`
-	Scope     string   `json:"scope,omitempty"`
+	ID               string   `json:"client_id,omitempty"`
+	Name             string   `json:"client_name,omitempty"`
+	Redirects        []string `json:"redirect_uris"`
+	Method           string   `json:"token_endpoint_auth_method,omitempty"`
+	MethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	Grants           []string `json:"grant_types,omitempty"`
+	Responses        []string `json:"response_types,omitempty"`
+	Scope            string   `json:"scope,omitempty"`
 }
 
 //go:generate go tool mockgen -source=clients.go -destination=resolver_mock_test.go -package=main
@@ -242,7 +243,15 @@ func validateMetadata(m clientMetadata, id string) (client, bool) {
 		if m.ID != id || strings.TrimSpace(m.Name) == "" {
 			return c, false
 		}
-		if c.method == "" {
+		// The server supports only public CIMD clients. A client with a
+		// different preferred method must explicitly advertise none as an
+		// alternative; never silently downgrade a confidential-only client.
+		if m.MethodsSupported != nil {
+			if !slices.Contains(m.MethodsSupported, "none") {
+				return c, false
+			}
+			c.method = "none"
+		} else if c.method == "" {
 			c.method = "none"
 		}
 		if c.method != "none" {
@@ -260,7 +269,11 @@ func validateMetadata(m clientMetadata, id string) (client, bool) {
 		}
 	}
 	if !visible(m.Name, 160) || len(m.Redirects) == 0 || len(m.Redirects) > 16 ||
-		(m.Scope != "" && m.Scope != scope) || (m.Responses != nil && !slices.Equal(m.Responses, []string{"code"})) {
+		(m.Scope != "" && m.Scope != scope) {
+		return c, false
+	}
+	if m.Responses != nil && (!slices.Contains(m.Responses, "code") ||
+		(id == "" && !slices.Equal(m.Responses, []string{"code"}))) {
 		return c, false
 	}
 	for _, uri := range m.Redirects {
@@ -269,12 +282,20 @@ func validateMetadata(m clientMetadata, id string) (client, bool) {
 		}
 	}
 	if m.Grants != nil {
-		if !slices.Contains(m.Grants, "authorization_code") || len(m.Grants) > 2 {
+		if !slices.Contains(m.Grants, "authorization_code") {
 			return c, false
 		}
-		for _, grant := range m.Grants {
-			if grant != "authorization_code" && grant != "refresh_token" {
+		// CIMD documents describe a client's full capabilities, not a DCR
+		// request for every listed grant. Only code and refresh can be used
+		// here. Keep DCR's existing strict server-side registration policy.
+		if id == "" {
+			if len(m.Grants) > 2 {
 				return c, false
+			}
+			for _, grant := range m.Grants {
+				if grant != "authorization_code" && grant != "refresh_token" {
+					return c, false
+				}
 			}
 		}
 	}
