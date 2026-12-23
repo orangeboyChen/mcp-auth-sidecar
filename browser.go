@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -73,7 +72,7 @@ func (s *server) findSession(w http.ResponseWriter, r *http.Request, id string) 
 		return browserSession{}, false
 	}
 	session, err := s.db.session(r.Context(), browserSession{id: id, browser: browser, issuer: s.cfg.issuer, resource: s.cfg.resource})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, errMissing) {
 		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return session, false
 	}
@@ -132,7 +131,7 @@ func (s *server) finishBrowser(w http.ResponseWriter, r *http.Request, session b
 		code = randomValue()
 	}
 	if err := s.db.finishSession(r.Context(), session, subject, code); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, errMissing) {
 			oauthError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}

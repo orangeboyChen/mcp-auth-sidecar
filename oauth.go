@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func (s *server) boundResource(raw string) bool {
@@ -106,7 +104,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		c, err = s.metadata.discover(r.Context(), s.db, id)
 	}
 	switch {
-	case errors.Is(err, errClient), errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, errClient), errors.Is(err, errMissing):
 		oauthError(w, http.StatusBadRequest, "invalid_client")
 		return
 	case err != nil:
@@ -153,7 +151,7 @@ func (s *server) authenticateClient(w http.ResponseWriter, r *http.Request, form
 		if err == nil && method == c.method && (method == "none" || equalSecret(c.secretHash, digest(secret))) {
 			return id, true
 		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err != nil && !errors.Is(err, errMissing) {
 			unavailable(w)
 			return "", false
 		}

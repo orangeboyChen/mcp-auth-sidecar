@@ -42,7 +42,7 @@ func run(ctx context.Context, args []string, get func(string) string, input io.R
 	if err != nil {
 		return errors.New("database connection or migration failed")
 	}
-	defer db.pool.Close()
+	defer db.close()
 	worker, stopWorker := context.WithCancel(ctx)
 	defer stopWorker()
 	go maintain(worker, db, logger, time.Minute)

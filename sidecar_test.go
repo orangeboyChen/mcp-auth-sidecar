@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"gorm.io/gorm"
 )
 
 func TestSidecar(t *testing.T) {
@@ -64,11 +64,17 @@ func integrationDB(ctx context.Context) *store {
 	}
 	db, err := openStore(ctx, dsn)
 	Expect(err).NotTo(HaveOccurred())
-	DeferCleanup(db.pool.Close)
-	_, err = db.pool.Exec(ctx, `TRUNCATE oauth_clients, cimd_cache, browser_sessions, authorization_codes,
-  token_families, refresh_tokens, access_tokens, rate_limits`)
-	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(db.close)
+	cleanup := db.orm.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true})
+	for i := len(initialModels) - 1; i >= 0; i-- {
+		Expect(cleanup.Delete(initialModels[i]).Error).To(Succeed())
+	}
 	return db
+}
+
+func expireRows(ctx context.Context, db *store, model any, filter map[string]any) error {
+	return db.orm.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: len(filter) == 0}).
+		Model(model).Where(filter).Update("expires_at", time.Now().Add(-time.Minute)).Error
 }
 
 func fixtureConfig(upstream string) config {
@@ -262,7 +268,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 
 		other, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(other.pool.Close)
+		DeferCleanup(other.close)
 		otherServer := newServer(cfg, other)
 		replica, peer := site(otherServer)
 		fields := exchangeFields(id, verifier, code)
@@ -298,6 +304,46 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		response = request(peer, "DELETE", replica.URL+"/mcp", "", "", "Authorization", bearer,
 			"Mcp-Protocol-Version", "2026-07-28", "Mcp-Session-Id", "synthetic-session")
 		Expect(response.StatusCode).To(Equal(204))
+	})
+
+	It("preserves trailing-slash resource and upstream paths with an explicit default HTTPS port", func() {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			Expect(r.URL.Path).To(Equal("/rpc/"))
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		DeferCleanup(upstream.Close)
+		env := envFixture()
+		env["ISSUER_URL"] = "https://sidecar.example.test:443/auth"
+		env["RESOURCE_URL"] = "https://sidecar.example.test:443/mcp/"
+		env["UPSTREAM_URL"] = upstream.URL + "/rpc/"
+		cfg, err := loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		ts, h := site(newServer(cfg, db))
+		Expect(request(h, "GET", ts.URL+"/mcp", "", "").StatusCode).To(Equal(404))
+		challenge := request(h, "GET", ts.URL+"/mcp/", "", "")
+		Expect(challenge.StatusCode).To(Equal(401))
+		Expect(challenge.Header.Get("WWW-Authenticate")).To(ContainSubstring("https://sidecar.example.test:443/.well-known/oauth-protected-resource/mcp/"))
+		metadata := request(h, "GET", ts.URL+"/.well-known/oauth-protected-resource/mcp/", "", "")
+		Expect(bodyOf(metadata)).To(ContainSubstring(cfg.resource))
+
+		id, _ := registerFixture(h, ts.URL, "none")
+		verifier := randomValue()
+		fields := authorizeFields(id, verifier)
+		fields.Set("resource", cfg.resource)
+		session := startLogin(h, ts.URL, fields)
+		response := post(h, ts.URL, "/auth/login", localForm(session), "Origin", "https://sidecar.example.test")
+		Expect(response.StatusCode).To(Equal(303))
+		target, err := response.Location()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(target.Query().Get("iss")).To(Equal(cfg.issuer))
+		exchange := exchangeFields(id, verifier, target.Query().Get("code"))
+		exchange.Set("resource", strings.TrimSuffix(cfg.resource, "/"))
+		Expect(post(h, ts.URL, "/auth/token", exchange).StatusCode).To(Equal(400))
+		exchange.Set("resource", cfg.resource)
+		pair := pairFrom(post(h, ts.URL, "/auth/token", exchange))
+		Expect(request(h, "GET", ts.URL+"/mcp/", "", "", "Authorization", "Bearer "+pair.Access,
+			"Origin", "https://sidecar.example.test").StatusCode).To(Equal(202))
 	})
 
 	It("enforces browser binding, origin, session expiry, denial, and local login rate limits", func() {
@@ -336,8 +382,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(target.Query().Get("state")).To(Equal(q.Get("state")))
 		Expect(post(h, ts.URL, "/auth/login", localForm(sid)).StatusCode).To(Equal(400))
 		expired := startLogin(h, ts.URL, q)
-		_, err = db.pool.Exec(ctx, "UPDATE browser_sessions SET expires_at=now() WHERE id=$1", digest(expired))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(expireRows(ctx, db, &browserSessionRow{}, map[string]any{"id": digest(expired)})).To(Succeed())
 		Expect(post(h, ts.URL, "/auth/login", localForm(expired)).StatusCode).To(Equal(400))
 	})
 
@@ -350,21 +395,21 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		verifier := randomValue()
 		sid := startLogin(browser, first.URL, authorizeFields(id, verifier))
 		first.Close()
-		db.pool.Close()
+		db.close()
 
 		restored, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(restored.pool.Close)
+		DeferCleanup(restored.close)
 		second, continued := site(newServer(cfg, restored))
 		continued.Jar = browser.Jar
 		code := approve(continued, second.URL, sid).Query().Get("code")
 		pair := pairFrom(post(continued, second.URL, "/auth/token", exchangeFields(id, verifier, code)))
 		second.Close()
-		restored.pool.Close()
+		restored.close()
 
 		recovered, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(recovered.pool.Close)
+		DeferCleanup(recovered.close)
 		third, resource := site(newServer(cfg, recovered))
 		Expect(request(resource, "GET", third.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access).StatusCode).To(Equal(202))
 		Expect(pairFrom(post(resource, third.URL, "/auth/token", refreshFields(id, pair.Refresh))).Refresh).NotTo(Equal(pair.Refresh))
@@ -439,7 +484,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		ts, h := site(newServer(cfg, db))
 		replicaDB, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(replicaDB.pool.Close)
+		DeferCleanup(replicaDB.close)
 		replica, peer := site(newServer(cfg, replicaDB))
 		id, _ := registerFixture(h, ts.URL, "none")
 		wrongID, _ := registerFixture(h, ts.URL, "none")
@@ -475,30 +520,35 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 	})
 
 	It("serializes concurrent migrations, code consumption, and refresh rotation in PostgreSQL", func() {
-		// A separate schema exercises concurrent first boot against an empty catalog.
-		schemaName := "test_" + digest(randomValue())[:16]
-		_, err := db.pool.Exec(ctx, "CREATE SCHEMA "+schemaName)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() {
-			_, err := db.pool.Exec(context.Background(), "DROP SCHEMA "+schemaName+" CASCADE")
-			Expect(err).NotTo(HaveOccurred())
-		})
-		dsn, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
-		Expect(err).NotTo(HaveOccurred())
-		q := dsn.Query()
-		q.Set("search_path", schemaName)
-		dsn.RawQuery = q.Encode()
+		// Drop the fixture tables to exercise concurrent first boot on the dedicated test database.
+		models := append([]any{&schemaLock{}}, initialModels...)
+		Expect(db.orm.WithContext(ctx).Migrator().DropTable(models...)).To(Succeed())
+		dsn := os.Getenv("TEST_DATABASE_URL")
 		var replicas [2]*store
 		var failures [2]error
 		var wg sync.WaitGroup
 		for i := range replicas {
-			wg.Go(func() { replicas[i], failures[i] = openStore(ctx, dsn.String()) })
+			wg.Go(func() { replicas[i], failures[i] = openStore(ctx, dsn) })
 		}
 		wg.Wait()
 		for i, db := range replicas {
 			Expect(failures[i]).NotTo(HaveOccurred())
-			DeferCleanup(db.pool.Close)
+			DeferCleanup(db.close)
 		}
+		var allowed [2]bool
+		for i, db := range replicas {
+			wg.Go(func() { allowed[i], failures[i] = db.allow(ctx, "shared-fixture-bucket", 1) })
+		}
+		wg.Wait()
+		Expect(failures).To(ConsistOf(nil, nil))
+		Expect(allowed).To(ConsistOf(true, false))
+		expired := time.Now().Add(-2 * time.Minute)
+		Expect(replicas[0].orm.WithContext(ctx).Model(&rateLimit{Bucket: "shared-fixture-bucket"}).
+			Update("window_start", expired).Error).To(Succeed())
+		reset, err := replicas[1].allow(ctx, "shared-fixture-bucket", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reset).To(BeTrue())
+
 		makeCode := func() string {
 			sid := browserSession{id: randomValue(), browser: randomValue(), issuer: cfg.issuer, resource: cfg.resource,
 				client: "fixture", name: "fixture", redirect: fixtureRedirect, challenge: challenge("proof"), refresh: true}
@@ -538,10 +588,9 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(db.startSession(ctx, session)).To(Succeed())
 		code := randomValue()
 		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
-		Expect(db.finishSession(ctx, session, "local:admin", randomValue())).To(MatchError(pgx.ErrNoRows))
-		_, err := db.pool.Exec(ctx, "UPDATE authorization_codes SET expires_at=now()")
-		Expect(err).NotTo(HaveOccurred())
-		_, err = db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"))
+		Expect(db.finishSession(ctx, session, "local:admin", randomValue())).To(MatchError(errMissing))
+		Expect(expireRows(ctx, db, &authorizationCode{}, nil)).To(Succeed())
+		_, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"))
 		Expect(err).To(MatchError(errGrant))
 
 		Expect(db.startSession(ctx, session)).To(Succeed())
@@ -549,20 +598,19 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
 		pair, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = db.pool.Exec(ctx, "UPDATE access_tokens SET expires_at=now()")
-		Expect(err).NotTo(HaveOccurred())
+		Expect(expireRows(ctx, db, &accessToken{}, nil)).To(Succeed())
 		valid, err := db.validAccess(ctx, pair.Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(valid).To(BeFalse())
-		_, err = db.pool.Exec(ctx, `UPDATE token_families SET expires_at=now(); UPDATE authorization_codes SET expires_at=now()`)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(expireRows(ctx, db, &tokenFamily{}, nil)).To(Succeed())
+		Expect(expireRows(ctx, db, &authorizationCode{}, nil)).To(Succeed())
 		_, err = db.rotate(ctx, pair.Refresh, "fixture", cfg.issuer, cfg.resource)
 		Expect(err).To(MatchError(errGrant))
 		Expect(db.cleanup(ctx)).To(Succeed())
-		for _, table := range []string{"token_families", "authorization_codes", "access_tokens", "refresh_tokens"} {
-			var count int
-			Expect(db.pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count)).To(Succeed())
-			Expect(count).To(BeZero(), table)
+		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &accessToken{}, &refreshToken{}} {
+			var count int64
+			Expect(db.orm.WithContext(ctx).Model(model).Count(&count).Error).To(Succeed())
+			Expect(count).To(BeZero())
 		}
 	})
 
@@ -583,7 +631,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+fixtureStatic, "Authorization", "Bearer "+fixtureStatic).StatusCode).To(Equal(401))
 		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer invalid token").StatusCode).To(Equal(401))
 		id, _ := registerFixture(h, ts.URL, "none")
-		db.pool.Close()
+		db.close()
 		Expect(request(h, "GET", ts.URL+"/healthz", "", "").StatusCode).To(Equal(204))
 		Expect(request(h, "GET", ts.URL+"/readyz", "", "").StatusCode).To(Equal(503))
 		Expect(request(h, "GET", ts.URL+"/mcp", "", "", header...).StatusCode).To(Equal(503))
@@ -711,7 +759,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		var logs bytes.Buffer
 		closed, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
 		Expect(err).NotTo(HaveOccurred())
-		closed.pool.Close()
+		closed.close()
 		tickerCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 		defer cancel()
 		maintain(tickerCtx, closed, log.New(&logs, "", 0), time.Millisecond)

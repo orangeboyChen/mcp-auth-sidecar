@@ -2,21 +2,28 @@ package main
 
 import (
 	"context"
-	_ "embed"
+	"database/sql"
 	"errors"
+	"math"
 	"net/url"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
-//go:embed schema.sql
-var schema string
+var (
+	errGrant   = errors.New("invalid grant")
+	errMissing = gorm.ErrRecordNotFound
+	writeLock  = clause.Locking{Strength: "UPDATE"}
+)
 
-var errGrant = errors.New("invalid grant")
-
-type store struct{ pool *pgxpool.Pool }
+type store struct {
+	orm  *gorm.DB
+	pool *sql.DB
+}
 
 type client struct {
 	id, name, method, secretHash string
@@ -42,144 +49,191 @@ func openStore(ctx context.Context, dsn string) (*store, error) {
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return nil, errors.New("DATABASE_URL must be a PostgreSQL URL")
 	}
-	switch u.Query().Get("sslmode") {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["sslmode"]) != 1 {
+		return nil, errors.New("DATABASE_URL requires an explicit sslmode")
+	}
+	switch q.Get("sslmode") {
 	case "disable", "require", "verify-ca", "verify-full":
 	default:
 		return nil, errors.New("DATABASE_URL requires an explicit sslmode")
 	}
-	cfg, err := pgxpool.ParseConfig(dsn)
+	q.Set("connect_timeout", "5")
+	u.RawQuery = q.Encode()
+
+	orm, err := gorm.Open(postgres.Open(u.String()), &gorm.Config{
+		Logger: logger.Discard, DisableAutomaticPing: true, SkipDefaultTransaction: true,
+	})
 	if err != nil {
 		return nil, errors.New("invalid DATABASE_URL")
 	}
-	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := orm.DB()
 	if err != nil {
 		return nil, err
 	}
-	db := &store{pool: pool}
+	pool.SetMaxOpenConns(12)
+	pool.SetMaxIdleConns(4)
+	pool.SetConnMaxIdleTime(5 * time.Minute)
+	db := &store{orm: orm, pool: pool}
 	if err := db.migrate(ctx); err != nil {
-		pool.Close()
+		_ = pool.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
 func (db *store) migrate(ctx context.Context) error {
-	return pgx.BeginTxFunc(ctx, db.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		// Serialize catalog changes across replicas before executing any DDL.
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(608413320313071920)"); err != nil {
+	migrator := db.orm.WithContext(ctx).Migrator()
+	lock := schemaLock{ID: 1}
+	if !migrator.HasTable(&lock) {
+		// Another process may win creation of the lock table during first boot.
+		if err := migrator.CreateTable(&lock); err != nil && !migrator.HasTable(&lock) {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
-		return err
+	}
+	return db.transaction(ctx, func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&lock).Error; err != nil {
+			return err
+		}
+		if err := tx.Clauses(writeLock).Take(&lock).Error; err != nil {
+			return err
+		}
+
+		// Preserve the schema and defaults of databases created by earlier binaries.
+		// The ORM writes all required values on both existing and fresh databases.
+		migrator := tx.Migrator()
+		for _, model := range initialModels {
+			if !migrator.HasTable(model) {
+				if err := migrator.CreateTable(model); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 
+func (db *store) transaction(ctx context.Context, f func(*gorm.DB) error) error {
+	return db.orm.WithContext(ctx).Transaction(f, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
+func (db *store) close() { _ = db.pool.Close() }
+
+func (db *store) ready(ctx context.Context) error { return db.pool.PingContext(ctx) }
+
+func unexpired(at time.Time) clause.Gt { return clause.Gt{Column: "expires_at", Value: at} }
+
 func (db *store) putClient(ctx context.Context, c client) error {
-	_, err := db.pool.Exec(ctx, `INSERT INTO oauth_clients
-  (id, name, redirects, auth_method, secret_hash, refresh) VALUES ($1,$2,$3,$4,$5,$6)`,
-		c.id, c.name, c.redirects, c.method, c.secretHash, c.refresh)
-	return err
+	return db.orm.WithContext(ctx).Create(&oauthClient{
+		ID: c.id, Name: c.name, Redirects: c.redirects, AuthMethod: c.method, SecretHash: c.secretHash, Refresh: c.refresh,
+	}).Error
 }
 
 func (db *store) client(ctx context.Context, id string) (client, error) {
-	c := client{id: id}
-	err := db.pool.QueryRow(ctx, `SELECT name, redirects, auth_method, secret_hash, refresh
-  FROM oauth_clients WHERE id=$1`, id).Scan(&c.name, &c.redirects, &c.method, &c.secretHash, &c.refresh)
-	return c, err
+	row := oauthClient{ID: id}
+	err := db.orm.WithContext(ctx).Take(&row).Error
+	return client{id: row.ID, name: row.Name, redirects: row.Redirects, method: row.AuthMethod,
+		secretHash: row.SecretHash, refresh: row.Refresh}, err
 }
 
 func (db *store) cachedDocument(ctx context.Context, key string) ([]byte, error) {
-	var body []byte
-	err := db.pool.QueryRow(ctx, `SELECT document FROM cimd_cache WHERE id=$1 AND expires_at>now()`, key).Scan(&body)
-	return body, err
+	row := cimdCacheEntry{ID: key}
+	err := db.orm.WithContext(ctx).Where(unexpired(time.Now())).Take(&row).Error
+	return row.Document, err
 }
 
 func (db *store) cacheDocument(ctx context.Context, key string, body []byte, seconds int) error {
-	_, err := db.pool.Exec(ctx, `INSERT INTO cimd_cache (id, document, expires_at)
-  VALUES ($1,$2,now()+make_interval(secs => $3)) ON CONFLICT (id) DO UPDATE
-  SET document=excluded.document, expires_at=excluded.expires_at`, key, body, seconds)
-	return err
+	return db.orm.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"document", "expires_at"}),
+	}).Create(&cimdCacheEntry{ID: key, Document: body, ExpiresAt: time.Now().Add(time.Duration(seconds) * time.Second)}).Error
 }
 
 func (db *store) startSession(ctx context.Context, s browserSession) error {
-	_, err := db.pool.Exec(ctx, `INSERT INTO browser_sessions
-  (id, browser_hash, issuer, resource, client_id, client_name, redirect_uri, client_state, challenge, refresh)
-  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, digest(s.id), digest(s.browser), s.issuer, s.resource,
-		s.client, s.name, s.redirect, s.state, s.challenge, s.refresh)
-	return err
+	return db.orm.WithContext(ctx).Create(&browserSessionRow{
+		ID: digest(s.id), BrowserHash: digest(s.browser), Issuer: s.issuer, Resource: s.resource, ClientID: s.client,
+		ClientName: s.name, RedirectURI: s.redirect, ClientState: s.state, Challenge: s.challenge, Refresh: s.refresh,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}).Error
+}
+
+func activeSession(tx *gorm.DB, s browserSession, now time.Time) *gorm.DB {
+	return tx.Where(map[string]any{"id": digest(s.id), "browser_hash": digest(s.browser),
+		"issuer": s.issuer, "resource": s.resource}).Where(unexpired(now))
 }
 
 func (db *store) session(ctx context.Context, s browserSession) (browserSession, error) {
-	err := db.pool.QueryRow(ctx, `SELECT client_id,client_name,redirect_uri,client_state,challenge,oidc_state_hash,refresh
-  FROM browser_sessions WHERE id=$1 AND browser_hash=$2 AND issuer=$3 AND resource=$4 AND expires_at>now()`,
-		digest(s.id), digest(s.browser), s.issuer, s.resource).
-		Scan(&s.client, &s.name, &s.redirect, &s.state, &s.challenge, &s.oidcState, &s.refresh)
+	var row browserSessionRow
+	err := activeSession(db.orm.WithContext(ctx), s, time.Now()).Take(&row).Error
+	s.client, s.name, s.redirect, s.state = row.ClientID, row.ClientName, row.RedirectURI, row.ClientState
+	s.challenge, s.oidcState, s.refresh = row.Challenge, row.OIDCStateHash, row.Refresh
 	return s, err
 }
 
 func (db *store) setOIDCState(ctx context.Context, s browserSession, state string) error {
-	result, err := db.pool.Exec(ctx, `UPDATE browser_sessions SET oidc_state_hash=$3
-  WHERE id=$1 AND browser_hash=$2 AND expires_at>now()`, digest(s.id), digest(s.browser), digest(state))
-	if err == nil && result.RowsAffected() != 1 {
-		return pgx.ErrNoRows
+	result := activeSession(db.orm.WithContext(ctx), s, time.Now()).Model(&browserSessionRow{}).Update("oidc_state_hash", digest(state))
+	if result.Error == nil && result.RowsAffected != 1 {
+		return errMissing
 	}
-	return err
+	return result.Error
 }
 
 func (db *store) finishSession(ctx context.Context, s browserSession, subject, code string) error {
-	return pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
-		result, err := tx.Exec(ctx, `DELETE FROM browser_sessions WHERE id=$1 AND browser_hash=$2
-   AND issuer=$3 AND resource=$4 AND expires_at>now() AND ($5='' OR oidc_state_hash=$5)`,
-			digest(s.id), digest(s.browser), s.issuer, s.resource, s.oidcState)
-		if err != nil {
-			return err
+	return db.transaction(ctx, func(tx *gorm.DB) error {
+		now := time.Now()
+		active := activeSession(tx, s, now)
+		if s.oidcState != "" {
+			active = active.Where(map[string]any{"oidc_state_hash": s.oidcState})
 		}
-		if result.RowsAffected() != 1 {
-			return pgx.ErrNoRows
+		result := active.Delete(&browserSessionRow{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errMissing
 		}
 		if code == "" {
 			return nil
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO authorization_codes
-   (code_hash,client_id,issuer,resource,redirect_uri,challenge,subject,refresh)
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, digest(code), s.client, s.issuer, s.resource, s.redirect, s.challenge, subject, s.refresh)
-		return err
+		return tx.Create(&authorizationCode{CodeHash: digest(code), ClientID: s.client, Issuer: s.issuer,
+			Resource: s.resource, RedirectURI: s.redirect, Challenge: s.challenge, Subject: subject,
+			Refresh: s.refresh, ExpiresAt: now.Add(2 * time.Minute)}).Error
 	})
 }
 
 func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, redirect, proof string) (tokenPair, error) {
 	var pair tokenPair
 	var reused bool
-	err := pgx.BeginTxFunc(ctx, db.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		hash := digest(code)
-		var subject, family string
-		var refresh bool
-		err := tx.QueryRow(ctx, `SELECT subject, refresh, family FROM authorization_codes
-   WHERE code_hash=$1 AND client_id=$2 AND issuer=$3 AND resource=$4
-   AND ($5='' OR redirect_uri=$5) AND challenge=$6 AND expires_at>now()
-   FOR UPDATE`, hash, id, issuer, resource, redirect, proof).Scan(&subject, &refresh, &family)
-		if errors.Is(err, pgx.ErrNoRows) {
+	err := db.transaction(ctx, func(tx *gorm.DB) error {
+		now := time.Now()
+		grant := authorizationCode{CodeHash: digest(code)}
+		query := tx.Clauses(writeLock).Where(map[string]any{"client_id": id, "issuer": issuer, "resource": resource, "challenge": proof}).
+			Where(unexpired(now))
+		if redirect != "" {
+			query = query.Where(map[string]any{"redirect_uri": redirect})
+		}
+		err := query.Take(&grant).Error
+		if errors.Is(err, errMissing) {
 			return errGrant
 		}
 		if err != nil {
 			return err
 		}
-		if family != "" {
+		if grant.FamilyID != "" {
 			reused = true
-			_, err := tx.Exec(ctx, "UPDATE token_families SET revoked=true WHERE id=$1", family)
+			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Update("revoked", true).Error
+		}
+		expiry := now.Add(15 * time.Minute)
+		if grant.Refresh {
+			expiry = now.Add(30 * 24 * time.Hour)
+		}
+		family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource, Subject: grant.Subject, ExpiresAt: expiry}
+		if err := tx.Create(&family).Error; err != nil {
 			return err
 		}
-		family = randomValue()
-		if _, err := tx.Exec(ctx, `INSERT INTO token_families (id,client_id,issuer,resource,subject,expires_at)
-   VALUES ($1,$2,$3,$4,$5,now()+CASE WHEN $6 THEN interval '30 days' ELSE interval '15 minutes' END)`,
-			family, id, issuer, resource, subject, refresh); err != nil {
+		if err := tx.Model(&grant).Update("family", family.ID).Error; err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE authorization_codes SET family=$2 WHERE code_hash=$1", hash, family); err != nil {
-			return err
-		}
-		pair, err = issueTokens(ctx, tx, family, refresh)
+		pair, err = issueTokens(tx, family, grant.Refresh, now)
 		return err
 	})
 	if err == nil && reused {
@@ -188,16 +242,18 @@ func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, red
 	return pair, err
 }
 
-func issueTokens(ctx context.Context, tx pgx.Tx, family string, refresh bool) (tokenPair, error) {
-	pair := tokenPair{Access: randomValue(), Type: "Bearer", Scope: scope}
-	if err := tx.QueryRow(ctx, `INSERT INTO access_tokens (token_hash,family,expires_at)
-  SELECT $1,id,least(now()+interval '15 minutes',expires_at) FROM token_families WHERE id=$2
-  RETURNING ceil(extract(epoch FROM expires_at-now()))::integer`, digest(pair.Access), family).Scan(&pair.ExpiresIn); err != nil {
+func issueTokens(tx *gorm.DB, family tokenFamily, refresh bool, now time.Time) (tokenPair, error) {
+	expiry := now.Add(15 * time.Minute)
+	if family.ExpiresAt.Before(expiry) {
+		expiry = family.ExpiresAt
+	}
+	pair := tokenPair{Access: randomValue(), Type: "Bearer", Scope: scope, ExpiresIn: int(math.Ceil(expiry.Sub(now).Seconds()))}
+	if err := tx.Create(&accessToken{TokenHash: digest(pair.Access), FamilyID: family.ID, ExpiresAt: expiry}).Error; err != nil {
 		return tokenPair{}, err
 	}
 	if refresh {
 		pair.Refresh = randomValue()
-		if _, err := tx.Exec(ctx, "INSERT INTO refresh_tokens (token_hash,family) VALUES ($1,$2)", digest(pair.Refresh), family); err != nil {
+		if err := tx.Create(&refreshToken{TokenHash: digest(pair.Refresh), FamilyID: family.ID}).Error; err != nil {
 			return tokenPair{}, err
 		}
 	}
@@ -207,31 +263,37 @@ func issueTokens(ctx context.Context, tx pgx.Tx, family string, refresh bool) (t
 func (db *store) rotate(ctx context.Context, token, id, issuer, resource string) (tokenPair, error) {
 	var pair tokenPair
 	var reused bool
-	err := pgx.BeginTxFunc(ctx, db.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		hash := digest(token)
-		var family string
-		// Lock the family first. Read the refresh row in a separate statement so a
-		// waiter sees rotation by the previous lock holder at READ COMMITTED.
-		err := tx.QueryRow(ctx, `SELECT f.id FROM token_families f JOIN refresh_tokens r ON r.family=f.id
-   WHERE r.token_hash=$1 AND f.client_id=$2 AND f.issuer=$3 AND f.resource=$4
-   AND NOT f.revoked AND f.expires_at>now() FOR UPDATE OF f`, hash, id, issuer, resource).Scan(&family)
-		if errors.Is(err, pgx.ErrNoRows) {
+	err := db.transaction(ctx, func(tx *gorm.DB) error {
+		row := refreshToken{TokenHash: digest(token)}
+		if err := tx.Take(&row).Error; err != nil {
+			if errors.Is(err, errMissing) {
+				return errGrant
+			}
+			return err
+		}
+		now := time.Now()
+		family := tokenFamily{ID: row.FamilyID}
+		err := tx.Clauses(writeLock).Where(map[string]any{"client_id": id, "issuer": issuer, "resource": resource, "revoked": false}).
+			Where(unexpired(now)).Take(&family).Error
+		if errors.Is(err, errMissing) {
 			return errGrant
 		}
 		if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, "SELECT used FROM refresh_tokens WHERE token_hash=$1", hash).Scan(&reused); err != nil {
+
+		// Read again after locking the family to see the previous rotation's result.
+		if err := tx.Take(&row).Error; err != nil {
 			return err
 		}
-		if reused {
-			_, err := tx.Exec(ctx, "UPDATE token_families SET revoked=true WHERE id=$1", family)
+		if row.Used {
+			reused = true
+			return tx.Model(&family).Update("revoked", true).Error
+		}
+		if err := tx.Model(&row).Update("used", true).Error; err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE refresh_tokens SET used=true WHERE token_hash=$1", hash); err != nil {
-			return err
-		}
-		pair, err = issueTokens(ctx, tx, family, true)
+		pair, err = issueTokens(tx, family, true, now)
 		return err
 	})
 	if err == nil && reused {
@@ -241,49 +303,76 @@ func (db *store) rotate(ctx context.Context, token, id, issuer, resource string)
 }
 
 func (db *store) revoke(ctx context.Context, token, id, issuer, resource string) error {
-	return pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE token_families f SET revoked=true FROM refresh_tokens r
-   WHERE r.token_hash=$1 AND r.family=f.id AND f.client_id=$2 AND f.issuer=$3 AND f.resource=$4`,
-			digest(token), id, issuer, resource); err != nil {
+	return db.transaction(ctx, func(tx *gorm.DB) error {
+		hash := digest(token)
+		binding := map[string]any{"client_id": id, "issuer": issuer, "resource": resource}
+		refresh := refreshToken{TokenHash: hash}
+		err := tx.Take(&refresh).Error
+		if err == nil {
+			return tx.Model(&tokenFamily{ID: refresh.FamilyID}).Where(binding).Update("revoked", true).Error
+		}
+		if !errors.Is(err, errMissing) {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM access_tokens a USING token_families f
-   WHERE a.token_hash=$1 AND a.family=f.id AND f.client_id=$2 AND f.issuer=$3 AND f.resource=$4`,
-			digest(token), id, issuer, resource)
-		return err
+		access := accessToken{TokenHash: hash}
+		err = tx.InnerJoins("Family", tx.Where(binding)).Take(&access).Error
+		if errors.Is(err, errMissing) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Delete(&access).Error
 	})
 }
 
 func (db *store) validAccess(ctx context.Context, token, issuer, resource string) (bool, error) {
-	var valid bool
-	err := db.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM access_tokens a JOIN token_families f ON a.family=f.id
-  WHERE a.token_hash=$1 AND f.issuer=$2 AND f.resource=$3 AND NOT f.revoked
-  AND a.expires_at>now() AND f.expires_at>now())`, digest(token), issuer, resource).Scan(&valid)
-	return valid, err
-}
-
-func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool, error) {
-	var marker int
-	err := db.pool.QueryRow(ctx, `INSERT INTO rate_limits (bucket,window_start,attempts)
-  VALUES ($1,now(),1)
-  ON CONFLICT (bucket) DO UPDATE SET
-   attempts=CASE WHEN rate_limits.window_start<=now()-interval '1 minute' THEN 1 ELSE rate_limits.attempts+1 END,
-   window_start=CASE WHEN rate_limits.window_start<=now()-interval '1 minute' THEN now() ELSE rate_limits.window_start END
-  WHERE rate_limits.attempts<$2 OR rate_limits.window_start<=now()-interval '1 minute' RETURNING 1`, bucket, perMinute).Scan(&marker)
-	if errors.Is(err, pgx.ErrNoRows) {
+	now := time.Now()
+	tx := db.orm.WithContext(ctx)
+	access := accessToken{TokenHash: digest(token)}
+	family := tx.Where(map[string]any{"issuer": issuer, "resource": resource, "revoked": false}).Where(
+		clause.Gt{Column: clause.Column{Table: "Family", Name: "expires_at"}, Value: now},
+	)
+	err := tx.InnerJoins("Family", family).Where(
+		clause.Gt{Column: clause.Column{Table: clause.CurrentTable, Name: "expires_at"}, Value: now},
+	).Take(&access).Error
+	if errors.Is(err, errMissing) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
+func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool, error) {
+	allowed := false
+	err := db.transaction(ctx, func(tx *gorm.DB) error {
+		now := time.Now()
+		rate := rateLimit{Bucket: bucket, WindowStart: now}
+		// Return the current row under a write lock, including for a new bucket.
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "bucket"}}, DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
+		}, clause.Returning{}).Create(&rate).Error; err != nil {
+			return err
+		}
+		if !rate.WindowStart.After(now.Add(-time.Minute)) {
+			rate.WindowStart, rate.Attempts = now, 0
+		}
+		if int(rate.Attempts) >= perMinute {
+			return nil
+		}
+		allowed = true
+		return tx.Model(&rate).Updates(map[string]any{"attempts": rate.Attempts + 1, "window_start": rate.WindowStart}).Error
+	})
+	return allowed && err == nil, err
+}
+
 func (db *store) cleanup(ctx context.Context) error {
-	_, err := db.pool.Exec(ctx, `
-  DELETE FROM token_families WHERE expires_at<=now();
-  DELETE FROM access_tokens WHERE expires_at<=now();
-  DELETE FROM authorization_codes WHERE expires_at<=now();
-  DELETE FROM browser_sessions WHERE expires_at<=now();
-  DELETE FROM cimd_cache WHERE expires_at<=now();
-  DELETE FROM rate_limits WHERE window_start<now()-interval '2 minutes';
- `)
-	return err
+	return db.transaction(ctx, func(tx *gorm.DB) error {
+		now := time.Now()
+		for _, model := range []any{&tokenFamily{}, &accessToken{}, &authorizationCode{}, &browserSessionRow{}, &cimdCacheEntry{}} {
+			if err := tx.Where(clause.Lte{Column: "expires_at", Value: now}).Delete(model).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
+	})
 }

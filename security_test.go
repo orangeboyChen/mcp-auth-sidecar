@@ -35,6 +35,8 @@ var _ = Describe("defensive configuration and URL policy", func() {
 			{"DATABASE_URL", ""}, {"ISSUER_URL", "http://example.test"}, {"ISSUER_URL", "https://example.test/"},
 			{"ISSUER_URL", "https://UPPER.test"}, {"RESOURCE_URL", "https://example.test/mcp#fragment"},
 			{"RESOURCE_URL", "https://example.test/mcp%2falias"}, {"RESOURCE_URL", "https://example.test/healthz"},
+			{"RESOURCE_URL", "HTTPS://example.test/mcp"}, {"RESOURCE_URL", "https://example.test:65536/mcp"},
+			{"RESOURCE_URL", "https://example.test/mcp//"}, {"UPSTREAM_URL", "http://localhost:/mcp"},
 			{"RESOURCE_URL", "https://example.test/auth/token"}, {"RESOURCE_URL", "https://example.test/.well-known/oauth-authorization-server/auth"},
 			{"UPSTREAM_URL", "http://user:password@localhost/mcp"}, {"UPSTREAM_URL", "http://localhost/mcp?q=1"},
 			{"UPSTREAM_URL", "http://localhost/mcp/../file"}, {"ADMIN_PASSWORD_HASH", "invalid"},
@@ -56,7 +58,7 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		env["LISTEN_ADDR"] = "127.0.0.1:7070"
 		env["ADMIN_USERNAME"] = "operator"
 		env["CIMD_TRUSTED_CIDRS"] = "198.18.0.0/15, fd12:3456::/48"
-		env["OIDC_ISSUER_URL"] = "https://oidc.example.test"
+		env["OIDC_ISSUER_URL"] = "https://oidc.example.test/"
 		env["OIDC_CLIENT_ID"] = "sidecar"
 		env["OIDC_CLIENT_SECRET"] = "local-fixture"
 		env["OIDC_ALLOWED_SUBJECTS"] = "immutable-a, immutable-b"
@@ -65,10 +67,15 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(cfg.staticDigest).To(Equal(digestBytes(fixtureStatic)))
 		Expect(cfg.trusted).To(HaveLen(2))
 		Expect(cfg.oidcSubjects).To(Equal(map[string]bool{"immutable-a": true, "immutable-b": true}))
+		Expect(cfg.oidcIssuer).To(Equal("https://oidc.example.test/"))
 		Expect(cfg.dcr).To(BeFalse())
 		Expect(cfg.maxBody).To(Equal(int64(900)))
 		Expect(cfg.username).To(Equal("operator"))
 		Expect(cfg.listen).To(Equal("127.0.0.1:7070"))
+		env["RESOURCE_URL"] = "https://example.test/"
+		cfg, err = loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(metadataPath(cfg.resourceURL)).To(Equal("/.well-known/oauth-protected-resource"))
 	})
 
 	It("validates client identifier and redirect syntax, allowing native loopback port selection", func() {
@@ -263,8 +270,7 @@ var _ = Describe("CIMD authorization with a synthetic metadata endpoint", func()
 			Expect(bodyOf(response)).To(ContainSubstring("invalid_client"))
 		}
 		Expect(hits.Load()).To(Equal(int32(6)))
-		_, err = db.pool.Exec(ctx, "UPDATE cimd_cache SET expires_at=now()")
-		Expect(err).NotTo(HaveOccurred())
+		Expect(expireRows(ctx, db, &cimdCacheEntry{}, nil)).To(Succeed())
 		q.Set("client_id", id)
 		_ = startLogin(h, ts.URL, q)
 		Expect(hits.Load()).To(Equal(int32(7)))

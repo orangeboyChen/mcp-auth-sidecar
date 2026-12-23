@@ -47,7 +47,8 @@ var _ = Describe("optional OIDC login", func() {
 					w.WriteHeader(503)
 					return
 				}
-				tokenURL := issuer + "/token"
+				base := strings.TrimSuffix(issuer, "/")
+				tokenURL := base + "/token"
 				if mode.Load() == "insecure" {
 					tokenURL = "http://example.test/token"
 				}
@@ -55,8 +56,8 @@ var _ = Describe("optional OIDC login", func() {
 				if mode.Load() == "plain" {
 					methods = []string{"plain"}
 				}
-				writeJSON(w, 200, map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": tokenURL,
-					"jwks_uri": issuer + "/keys", "id_token_signing_alg_values_supported": []string{"RS256"},
+				writeJSON(w, 200, map[string]any{"issuer": issuer, "authorization_endpoint": base + "/authorize", "token_endpoint": tokenURL,
+					"jwks_uri": base + "/keys", "id_token_signing_alg_values_supported": []string{"RS256"},
 					"code_challenge_methods_supported": methods, "token_endpoint_auth_methods_supported": []string{"client_secret_basic"}})
 			case "/token":
 				if r.FormValue("code") == "bad-exchange" {
@@ -80,6 +81,15 @@ var _ = Describe("optional OIDC login", func() {
 					claims["sub"] = "unknown-subject"
 				case "bad-audience":
 					claims["aud"] = "different-client"
+				case "additional-audience":
+					claims["aud"] = []string{cfg.oidcID, "another-audience"}
+					claims["azp"] = cfg.oidcID
+				case "bad-authorized-party":
+					claims["azp"] = "different-client"
+				case "malformed-authorized-party":
+					claims["azp"] = 42
+				case "good-code":
+					claims["azp"] = cfg.oidcID
 				}
 				token := signedIDToken(key, claims)
 				if r.FormValue("code") == "bad-signature" {
@@ -94,7 +104,7 @@ var _ = Describe("optional OIDC login", func() {
 			}
 		}))
 		DeferCleanup(provider.Close)
-		issuer = provider.URL
+		issuer = provider.URL + "/"
 		cfg.oidcIssuer, cfg.oidcID, cfg.oidcSecret = issuer, "sidecar-test", "synthetic-client-secret"
 		cfg.oidcSubjects = map[string]bool{"allowed-sub": true}
 		s := newServer(cfg, db)
@@ -131,7 +141,8 @@ var _ = Describe("optional OIDC login", func() {
 		state := data.Get("state")
 		Expect(callback("code", session+"."+randomValue(), "").StatusCode).To(Equal(400))
 		Expect(callback("code", state, "https://different-provider.test").StatusCode).To(Equal(400))
-		for _, code := range []string{"bad-exchange", "bad-nonce", "bad-subject", "bad-audience", "bad-signature"} {
+		for _, code := range []string{"bad-exchange", "bad-nonce", "bad-subject", "bad-audience", "additional-audience",
+			"bad-authorized-party", "malformed-authorized-party", "bad-signature"} {
 			Expect(callback(code, state, "").StatusCode).To(Equal(401), code)
 		}
 		response = callback("good-code", state, issuer)

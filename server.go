@@ -124,7 +124,7 @@ func method(w http.ResponseWriter, r *http.Request, allowed string) bool {
 func (s *server) databaseReady(w http.ResponseWriter, r *http.Request) bool {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := s.db.pool.Ping(ctx); err != nil {
+	if err := s.db.ready(ctx); err != nil {
 		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 		return false
 	}
@@ -190,7 +190,8 @@ func (s *server) throttle(w http.ResponseWriter, r *http.Request, group string, 
 
 func originAllowed(r *http.Request, u *url.URL) bool {
 	origins := r.Header.Values("Origin")
-	return len(origins) == 0 || (len(origins) == 1 && origins[0] == u.Scheme+"://"+u.Host)
+	// Both callers provide public HTTPS URLs. Browsers omit the default port in Origin.
+	return len(origins) == 0 || (len(origins) == 1 && origins[0] == u.Scheme+"://"+strings.TrimSuffix(u.Host, ":443"))
 }
 
 func (s *server) authorizationMetadata(w http.ResponseWriter) {

@@ -136,7 +136,17 @@ func (s *server) finishOIDC(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, _ := tokens.Extra("id_token").(string)
 	claims, err := provider.Verifier(&oidc.Config{ClientID: s.cfg.oidcID}).Verify(ctx, raw)
-	if err != nil || !equalSecret(claims.Nonce, oidcProof("nonce", session.browser, state)) || !s.cfg.oidcSubjects[claims.Subject] {
+	if err != nil || claims.Issuer != s.cfg.oidcIssuer || len(claims.Audience) != 1 ||
+		!equalSecret(claims.Nonce, oidcProof("nonce", session.browser, state)) || !s.cfg.oidcSubjects[claims.Subject] {
+		oauthError(w, http.StatusUnauthorized, "access_denied")
+		return
+	}
+	// The verifier checks audience membership. This sidecar trusts only its
+	// registered OIDC client and verifies the authorized party when supplied.
+	var identity struct {
+		AuthorizedParty *string `json:"azp"`
+	}
+	if err := claims.Claims(&identity); err != nil || (identity.AuthorizedParty != nil && *identity.AuthorizedParty != s.cfg.oidcID) {
 		oauthError(w, http.StatusUnauthorized, "access_denied")
 		return
 	}

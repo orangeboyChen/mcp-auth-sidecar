@@ -44,11 +44,11 @@ func loadConfig(get func(string) string) (config, error) {
 		return cfg, errors.New("DATABASE_URL is required")
 	}
 	var err error
-	if cfg.issuerURL, err = serviceURL(cfg.issuer, true); err != nil {
+	if cfg.issuerURL, err = serviceURL(cfg.issuer, true); err != nil || strings.HasSuffix(cfg.issuer, "/") {
 		return cfg, errors.New("ISSUER_URL must be a canonical HTTPS URL without a trailing slash")
 	}
 	if cfg.resourceURL, err = serviceURL(cfg.resource, true); err != nil {
-		return cfg, errors.New("RESOURCE_URL must be a canonical HTTPS URL without a trailing slash")
+		return cfg, errors.New("RESOURCE_URL must be a canonical HTTPS URL")
 	}
 	if cfg.upstream, err = serviceURL(value("UPSTREAM_URL", "http://127.0.0.1:3000/mcp"), false); err != nil {
 		return cfg, errors.New("UPSTREAM_URL must be a canonical HTTP or HTTPS URL")
@@ -113,11 +113,20 @@ func loadConfig(get func(string) string) (config, error) {
 
 func serviceURL(raw string, httpsOnly bool) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.EscapedPath() != u.Path ||
+	if err != nil || raw != u.String() || u.Hostname() == "" || u.User != nil || u.EscapedPath() != u.Path ||
 		u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(raw, "#%\\") ||
 		(u.Scheme != "https" && (httpsOnly || u.Scheme != "http")) ||
-		(u.Path != "" && path.Clean(u.Path) != u.Path) || (httpsOnly && (strings.HasSuffix(raw, "/") || u.Host != strings.ToLower(u.Host))) {
+		(httpsOnly && u.Host != strings.ToLower(u.Host)) || strings.HasSuffix(u.Host, ":") {
 		return nil, errors.New("invalid service URL")
+	}
+	if p := strings.TrimSuffix(u.Path, "/"); p != "" && (p == "/" || path.Clean(p) != p) {
+		return nil, errors.New("invalid service URL path")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+			return nil, errors.New("invalid service URL port")
+		}
 	}
 	return u, nil
 }
@@ -129,4 +138,10 @@ func resourcePath(u *url.URL) string {
 	return u.Path
 }
 
-func metadataPath(u *url.URL) string { return "/.well-known/oauth-protected-resource" + u.Path }
+func metadataPath(u *url.URL) string {
+	const prefix = "/.well-known/oauth-protected-resource"
+	if u.Path == "/" {
+		return prefix
+	}
+	return prefix + u.Path
+}

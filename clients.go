@@ -17,8 +17,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-
-	"github.com/jackc/pgx/v5"
 )
 
 var errClient = errors.New("invalid client metadata")
@@ -281,7 +279,7 @@ func (mc *metadataClient) discover(ctx context.Context, db *store, id string) (c
 	if err == nil {
 		return decodeClient(cached, id)
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(err, errMissing) {
 		return client{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, id, nil)

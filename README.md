@@ -15,13 +15,13 @@ The sidecar authenticates each MCP POST, GET, and DELETE. It preserves JSON-RPC 
 
 ## Configure
 
-Use environment variables for the binary and container. Supply a dedicated PostgreSQL database or schema with privileges to create and use the sidecar's tables and indexes. At startup, replicas share a PostgreSQL advisory lock while applying the schema. Sidecar replicas should use the same database, public URLs, and credentials.
+Use environment variables for the binary and container. Supply a dedicated PostgreSQL database or schema with privileges to create and use the sidecar's tables and indexes. The sidecar uses GORM for all database access. At startup, replicas lock a PostgreSQL row while creating any missing tables. Sidecar replicas should use the same database, public URLs, and credentials.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | Required | PostgreSQL URL, including explicit `sslmode`. Use `verify-full` with a trusted database CA in production. `disable` is available for isolated development. |
 | `ISSUER_URL` | Required | Canonical public HTTPS issuer, for example `https://mcp.example.com` or `https://mcp.example.com/auth`. Omit the trailing slash. |
-| `RESOURCE_URL` | Required | Canonical public HTTPS MCP endpoint, for example `https://mcp.example.com/mcp`. The path identifies the resource and must match the client connection URL. |
+| `RESOURCE_URL` | Required | Canonical public HTTPS MCP endpoint, for example `https://mcp.example.com/mcp`. Match the client connection URL, including any trailing slash in the resource path. |
 | `UPSTREAM_URL` | `http://127.0.0.1:3000/mcp` | Private MCP endpoint. For a standalone service, use an administrator-controlled private HTTP or HTTPS address. |
 | `LISTEN_ADDR` | `:8080` | Private HTTP bind address. |
 | `ADMIN_USERNAME` | `admin` | Local administrator username. |
@@ -73,7 +73,7 @@ All OAuth clients share the single `mcp:access` scope. It grants access to the o
 
 ### OIDC login
 
-Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, including any issuer path. The provider must advertise PKCE S256 and HTTPS authorization, token, and JWKS endpoints. Set the four OIDC environment variables and allow only the provider's immutable subject IDs. The sidecar verifies the ID token signature, issuer, audience, expiry, nonce, and subject. Local password login remains available during an OIDC outage.
+Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, including any issuer path. The provider must advertise PKCE S256 and HTTPS authorization, token, and JWKS endpoints. Set the four OIDC environment variables and allow only the provider's immutable subject IDs. The sidecar verifies the ID token signature, issuer, expiry, nonce, and subject. It requires the OIDC client ID as the sole audience and validates the authorized party claim when present. Local password login remains available during an OIDC outage.
 
 ### Static Bearer authentication
 
@@ -104,7 +104,7 @@ Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `op
 
 ## Develop
 
-Use Go 1.27.5 or later and a dedicated test database. The integration suite truncates sidecar tables in `TEST_DATABASE_URL`.
+Use Go 1.27.5 or later and a dedicated test database. The integration suite clears and recreates sidecar tables in `TEST_DATABASE_URL`.
 
 ```bash
 docker run --rm -d --name mcp-auth-sidecar-test-db \
