@@ -3,34 +3,27 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, log.Default()); err != nil {
+	if err := run(ctx, os.Args[1:], os.Getenv, ":8080", log.Default()); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, get func(string) string, input io.Reader, output io.Writer, logger *log.Logger) error {
+func run(ctx context.Context, args []string, get func(string) string, listenAddr string, logger *log.Logger) error {
 	if len(args) != 0 {
-		if len(args) == 1 && args[0] == "hash-password" {
-			return hashPassword(input, output)
-		}
-		return errors.New("usage: mcp-auth-sidecar [hash-password]")
+		return errors.New("usage: mcp-auth-sidecar")
 	}
 	cfg, err := loadConfig(get)
 	if err != nil {
@@ -46,7 +39,7 @@ func run(ctx context.Context, args []string, get func(string) string, input io.R
 	worker, stopWorker := context.WithCancel(ctx)
 	defer stopWorker()
 	go maintain(worker, db, logger, time.Minute)
-	httpServer := &http.Server{Addr: cfg.listen, Handler: newServer(cfg, db),
+	httpServer := &http.Server{Addr: listenAddr, Handler: newServer(cfg, db),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 		MaxHeaderBytes: 32 << 10, ErrorLog: log.New(io.Discard, "", 0)}
 	result := make(chan error, 1)
@@ -67,20 +60,6 @@ func run(ctx context.Context, args []string, get func(string) string, input io.R
 		}
 		return nil
 	}
-}
-
-func hashPassword(input io.Reader, output io.Writer) error {
-	raw, err := io.ReadAll(io.LimitReader(input, 75))
-	password := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
-	if err != nil || len(password) < 12 || len(password) > 72 || strings.ContainsAny(password, "\r\n") {
-		return errors.New("provide one password of 12 through 72 bytes on standard input")
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
-	if err != nil {
-		return errors.New("password hashing failed")
-	}
-	_, err = fmt.Fprintln(output, string(hash))
-	return err
 }
 
 func maintain(ctx context.Context, db *store, logger *log.Logger, interval time.Duration) {

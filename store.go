@@ -378,16 +378,6 @@ func (db *store) accessGrant(ctx context.Context, token, issuer, resource string
 	return access.Family, err
 }
 
-func (db *store) activeGrant(ctx context.Context, id, issuer, resource string) (tokenFamily, error) {
-	family := tokenFamily{ID: id}
-	err := db.orm.WithContext(ctx).Where(map[string]any{"issuer": issuer, "resource": resource, "revoked": false}).
-		Where(unexpired(time.Now())).Take(&family).Error
-	if errors.Is(err, errMissing) {
-		return tokenFamily{}, nil
-	}
-	return family, err
-}
-
 func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool, error) {
 	allowed := false
 	err := db.transaction(ctx, func(tx *gorm.DB) error {

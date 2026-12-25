@@ -23,13 +23,13 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 var _ = Describe("defensive configuration and URL policy", func() {
-	It("requires HTTPS, a valid password hash, and intentional static token and OIDC settings", func() {
-		cfg, err := loadConfig(lookup(envFixture()))
+	It("requires HTTPS, a valid password hash, and valid OIDC settings", func() {
+		defaults := envFixture()
+		delete(defaults, "ENABLE_DCR")
+		cfg, err := loadConfig(lookup(defaults))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cfg.listen).To(Equal(":8080"))
 		Expect(cfg.maxBody).To(Equal(int64(8 << 20)))
-		Expect(cfg.dcr).To(BeTrue())
-		Expect(cfg.staticDigest).To(BeEmpty())
+		Expect(cfg.dcr).To(BeFalse())
 		Expect(cfg.upstream.String()).To(Equal("http://127.0.0.1:3000/mcp"))
 		for _, tt := range []struct{ key, value string }{
 			{"DATABASE_URL", ""}, {"ISSUER_URL", "http://example.test"}, {"ISSUER_URL", "https://example.test/"},
@@ -39,13 +39,12 @@ var _ = Describe("defensive configuration and URL policy", func() {
 			{"RESOURCE_URL", "https://example.test/mcp//"}, {"UPSTREAM_URL", "http://localhost:/mcp"},
 			{"RESOURCE_URL", "https://example.test/auth/token"}, {"RESOURCE_URL", "https://example.test/.well-known/oauth-authorization-server/auth"},
 			{"UPSTREAM_URL", "http://user:password@localhost/mcp"}, {"UPSTREAM_URL", "http://localhost/mcp?q=1"},
-			{"UPSTREAM_URL", "http://localhost/mcp/../file"}, {"ADMIN_PASSWORD_HASH", "invalid"},
-			{"ADMIN_USERNAME", "admin\nforged"}, {"STATIC_BEARER_TOKEN", "short"}, {"STATIC_BEARER_TOKEN", strings.Repeat(" ", 32)},
+			{"UPSTREAM_URL", "http://localhost/mcp/../file"},
 			{"MAX_REQUEST_BYTES", "invalid"}, {"MAX_REQUEST_BYTES", "0"}, {"MAX_REQUEST_BYTES", "70000000"},
 			{"ENABLE_DCR", "maybe"}, {"CIMD_TRUSTED_CIDRS", "198.18.0.0/99"}, {"CIMD_TRUSTED_CIDRS", "0.0.0.0/0"},
-			{"UPSTREAM_GRANT_STATUS_TOKEN", "short"}, {"REFRESH_TOKEN_TTL", "500ms"},
+			{"REFRESH_TOKEN_TTL", "500ms"},
 			{"REFRESH_TOKEN_SLIDING", "maybe"}, {"REFRESH_TOKEN_MAX_LIFETIME", "invalid"},
-			{"CIMD_TRUSTED_CIDRS", "::ffff:198.18.0.0/112"}, {"OIDC_ISSUER_URL", "https://oidc.example.test"},
+			{"CIMD_TRUSTED_CIDRS", "::ffff:198.18.0.0/112"}, {"OIDC_ISSUER_URL", "http://oidc.example.test"},
 			{"OIDC_ALLOWED_SUBJECTS", "user-a,,user-b"}, {"OIDC_ALLOWED_EMAILS", "not-an-email"},
 			{"OIDC_ALLOWED_EMAILS", "owner@example.test,,other@example.test"}, {"OIDC_ALLOWED_EMAILS", "Owner <owner@example.test>"},
 		} {
@@ -55,11 +54,8 @@ var _ = Describe("defensive configuration and URL policy", func() {
 			Expect(err).To(HaveOccurred(), tt.key+"="+tt.value)
 		}
 		env := envFixture()
-		env["STATIC_BEARER_TOKEN"] = fixtureStatic
 		env["ENABLE_DCR"] = "false"
 		env["MAX_REQUEST_BYTES"] = "900"
-		env["LISTEN_ADDR"] = "127.0.0.1:7070"
-		env["ADMIN_USERNAME"] = "operator"
 		env["CIMD_TRUSTED_CIDRS"] = "198.18.0.0/15, fd12:3456::/48"
 		env["OIDC_ISSUER_URL"] = "https://oidc.example.test/"
 		env["OIDC_CLIENT_ID"] = "sidecar"
@@ -67,18 +63,11 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		env["OIDC_ALLOWED_SUBJECTS"] = "immutable-a, immutable-b"
 		cfg, err = loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(cfg.staticDigest).To(Equal(digestBytes(fixtureStatic)))
 		Expect(cfg.trusted).To(HaveLen(2))
 		Expect(cfg.oidcSubjects).To(Equal(map[string]bool{"immutable-a": true, "immutable-b": true}))
 		Expect(cfg.oidcIssuer).To(Equal("https://oidc.example.test/"))
 		Expect(cfg.dcr).To(BeFalse())
 		Expect(cfg.maxBody).To(Equal(int64(900)))
-		Expect(cfg.username).To(Equal("operator"))
-		Expect(cfg.listen).To(Equal("127.0.0.1:7070"))
-		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureStatic
-		_, err = loadConfig(lookup(env))
-		Expect(err).To(MatchError(ContainSubstring("independent Bearer credential")))
-		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureGrantStatus
 		env["REFRESH_TOKEN_SLIDING"], env["REFRESH_TOKEN_MAX_LIFETIME"] = "true", "1h"
 		_, err = loadConfig(lookup(env))
 		Expect(err).To(MatchError(ContainSubstring("REFRESH_TOKEN_MAX_LIFETIME")))
@@ -157,6 +146,7 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		env["OIDC_ISSUER_URL"] = "https://identity.example.test"
 		env["OIDC_CLIENT_ID"] = "fixture"
 		env["OIDC_CLIENT_SECRET"] = "synthetic-secret"
+		delete(env, "OIDC_ALLOWED_SUBJECTS")
 		_, err := loadConfig(lookup(env))
 		Expect(err).To(MatchError(ContainSubstring("allowed subjects or verified emails")))
 		env["OIDC_ALLOWED_EMAILS"] = "owner@example.test, other@example.test"
@@ -164,16 +154,12 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.oidcSubjects).To(BeEmpty())
 		Expect(cfg.oidcEmails).To(Equal(map[string]bool{"owner@example.test": true, "other@example.test": true}))
-		delete(env, "ADMIN_PASSWORD_HASH")
-		cfg, err = loadConfig(lookup(env))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(cfg.password).To(BeEmpty())
 		delete(env, "OIDC_ISSUER_URL")
 		delete(env, "OIDC_CLIENT_ID")
 		delete(env, "OIDC_CLIENT_SECRET")
 		delete(env, "OIDC_ALLOWED_EMAILS")
 		_, err = loadConfig(lookup(env))
-		Expect(err).To(MatchError(ContainSubstring("configure an OAuth identity provider")))
+		Expect(err).To(MatchError(ContainSubstring("OIDC requires an HTTPS issuer")))
 	})
 
 	It("validates metadata fields and cache freshness without accepting malformed or ambiguous JSON", func() {
@@ -262,27 +248,13 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		}
 	})
 
-	It("rejects unsafe CLI arguments and avoids hashing invalid password input", func(ctx SpecContext) {
-		var out strings.Builder
-		Expect(run(ctx, []string{"--wrong"}, lookup(nil), strings.NewReader(""), &out, nil)).To(MatchError(ContainSubstring("usage:")))
-		Expect(run(ctx, nil, lookup(nil), strings.NewReader(""), &out, nil)).To(MatchError("DATABASE_URL is required"))
-		for _, raw := range []string{"short", strings.Repeat("x", 73), "password with\na second line"} {
-			Expect(hashPassword(strings.NewReader(raw), &out)).To(MatchError(ContainSubstring("standard input")))
-		}
-		Expect(hashPassword(failingReader{}, &out)).To(MatchError(ContainSubstring("standard input")))
-		Expect(run(ctx, []string{"hash-password"}, lookup(nil), strings.NewReader(fixturePassword), failingWriter{}, nil)).To(MatchError("fixture write failed"))
+	It("rejects unsupported CLI arguments and invalid database configuration", func(ctx SpecContext) {
+		Expect(run(ctx, []string{"--wrong"}, lookup(nil), ":8080", nil)).To(MatchError(ContainSubstring("usage:")))
+		Expect(run(ctx, nil, lookup(nil), ":8080", nil)).To(MatchError("DATABASE_URL is required"))
 		_, err := openStore(ctx, "socket not a URL")
 		Expect(err).To(MatchError("DATABASE_URL must be a PostgreSQL URL"))
 	})
 })
-
-type failingReader struct{}
-
-func (failingReader) Read([]byte) (int, error) { return 0, errors.New("fixture read failed") }
-
-type failingWriter struct{}
-
-func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("fixture write failed") }
 
 var _ = Describe("CIMD authorization with a synthetic metadata endpoint", func() {
 	It("consumes valid HTTPS client metadata and caches only fresh validated documents", func(ctx SpecContext) {

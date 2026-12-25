@@ -11,7 +11,6 @@ import (
 )
 
 var (
-	bcryptHash   = regexp.MustCompile(`^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$`)
 	bearerToken  = regexp.MustCompile(`^[a-zA-Z0-9._~+/-]+=*$`)
 	opaqueValue  = regexp.MustCompile(`^[a-zA-Z0-9_-]{43}$`)
 	pkceVerifier = regexp.MustCompile(`^[a-zA-Z0-9._~-]{43,128}$`)

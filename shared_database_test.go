@@ -38,7 +38,6 @@ var _ = Describe("shared authorization database", func() {
 		env := envFixture()
 		env["DATABASE_URL"] = os.Getenv("TEST_DATABASE_URL")
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
-		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureGrantStatus
 		a, err := loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())
 		env["RESOURCE_URL"] = "https://other.example.test/mcp"
@@ -93,12 +92,6 @@ var _ = Describe("shared authorization database", func() {
 		active, err := replica.accessGrant(ctx, pair.Access, a.issuer, a.resource)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(active.ID).NotTo(BeEmpty())
-		status := func(h *http.Client, endpoint string) *http.Response {
-			return request(h, "POST", endpoint+grantStatusPath, "application/json",
-				`{"grant_id":"`+active.ID+`"}`, "Authorization", "Bearer "+fixtureGrantStatus)
-		}
-		Expect(bodyOf(status(otherClient, otherSite.URL))).To(MatchJSON(`{"active":false}`))
-		Expect(bodyOf(status(peer, two.URL))).To(ContainSubstring(`"active":true`))
 		Expect(request(otherClient, "GET", otherSite.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access).StatusCode).To(Equal(401))
 		renew := refreshFields(id, pair.Refresh)
 		renew.Set("resource", b.resource)
@@ -151,10 +144,10 @@ var _ = Describe("shared authorization database", func() {
 		Expect(other.cachedDocument(ctx, "same-document")).To(Equal([]byte("two")))
 		Expect(first.orm.Take(&unrelatedFixture{ID: "business-state"}).Error).To(Succeed())
 		Expect(post(peer, two.URL, "/auth/revoke", url.Values{"client_id": {id}, "token": {pair.Refresh}}).StatusCode).To(Equal(200))
-		Expect(bodyOf(status(client, one.URL))).To(MatchJSON(`{"active":false}`))
+		Expect(request(client, "GET", one.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access).StatusCode).To(Equal(401))
 	})
 
-	It("forwards OAuth and static Bearer MCP requests using the configured upstream key", func(ctx SpecContext) {
+	It("forwards OAuth MCP requests using the configured upstream key", func(ctx SpecContext) {
 		const businessKey = "synthetic-business-key"
 		db := integrationDB(ctx)
 		const eventRequest = `{"jsonrpc":"2.0", "id":1, "method":"events/subscribe", "params":{"callbackUrl":"https://callback.example.test/events"}}`
@@ -197,7 +190,6 @@ var _ = Describe("shared authorization database", func() {
 		env := envFixture()
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
 		env["UPSTREAM_API_KEY"] = businessKey
-		env["STATIC_BEARER_TOKEN"] = fixtureStatic
 		cfg, err := loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())
 		ts, client := site(newServer(cfg, db))
@@ -222,15 +214,13 @@ var _ = Describe("shared authorization database", func() {
 		}
 		checkForwarded("")
 
-		for _, token := range []string{pair.Access, fixtureStatic} {
-			for _, rpc := range []struct{ payload, reply string }{{eventRequest, eventReply}, {toolRequest, toolReply}} {
-				response := request(client, "POST", ts.URL+"/mcp", "application/json", rpc.payload,
-					"Authorization", "Bearer "+token, principalHeader, "spoof", grantHeader, randomValue())
-				Expect(response.StatusCode).To(Equal(http.StatusOK))
-				Expect(response.Header.Get("Mcp-Session-Id")).To(Equal("fixture-session"))
-				Expect(bodyOf(response)).To(Equal(rpc.reply))
-				checkForwarded(rpc.payload)
-			}
+		for _, rpc := range []struct{ payload, reply string }{{eventRequest, eventReply}, {toolRequest, toolReply}} {
+			response := request(client, "POST", ts.URL+"/mcp", "application/json", rpc.payload,
+				"Authorization", "Bearer "+pair.Access, principalHeader, "spoof", grantHeader, randomValue())
+			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			Expect(response.Header.Get("Mcp-Session-Id")).To(Equal("fixture-session"))
+			Expect(bodyOf(response)).To(Equal(rpc.reply))
+			checkForwarded(rpc.payload)
 		}
 		Expect(post(client, ts.URL, "/auth/revoke", url.Values{"client_id": {id}, "token": {pair.Refresh}}).StatusCode).To(Equal(http.StatusOK))
 

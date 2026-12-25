@@ -85,7 +85,7 @@ func oidcProof(kind, browser, state string) string {
 }
 
 func (s *server) startOIDC(w http.ResponseWriter, r *http.Request) {
-	_, session, ok := s.browserForm(w, r)
+	session, ok := s.browserForm(w, r)
 	if !ok || !s.throttle(w, r, "oidc", 30, 120) {
 		return
 	}
