@@ -21,8 +21,9 @@ var (
 )
 
 type store struct {
-	orm  *gorm.DB
-	pool *sql.DB
+	orm                         *gorm.DB
+	pool                        *sql.DB
+	issuer, resource, namespace string
 }
 
 type client struct {
@@ -45,6 +46,11 @@ type tokenPair struct {
 }
 
 func openStore(ctx context.Context, dsn string) (*store, error) {
+	return openConfiguredStore(ctx, config{database: dsn})
+}
+
+func openConfiguredStore(ctx context.Context, cfg config) (*store, error) {
+	dsn := cfg.database
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return nil, errors.New("DATABASE_URL must be a PostgreSQL URL")
@@ -75,6 +81,10 @@ func openStore(ctx context.Context, dsn string) (*store, error) {
 	pool.SetMaxIdleConns(4)
 	pool.SetConnMaxIdleTime(5 * time.Minute)
 	db := &store{orm: orm, pool: pool}
+	if cfg.sharedDatabase {
+		db.issuer, db.resource = cfg.issuer, cfg.resource
+		db.namespace = digest(cfg.issuer+"\x00"+cfg.resource) + ":"
+	}
 	if err := db.migrate(ctx); err != nil {
 		_ = pool.Close()
 		return nil, err
@@ -102,6 +112,24 @@ func (db *store) migrate(ctx context.Context) error {
 		// Preserve the schema and defaults of databases created by earlier binaries.
 		// The ORM writes all required values on both existing and fresh databases.
 		migrator := tx.Migrator()
+		if !migrator.HasTable(&storageMode{}) {
+			if db.namespace != "" && migrator.HasTable(&oauthClient{}) {
+				return errors.New("shared mode requires a new sidecar database")
+			}
+			if err := migrator.CreateTable(&storageMode{}); err != nil {
+				return err
+			}
+			if err := tx.Create(&storageMode{ID: 1, Shared: db.namespace != ""}).Error; err != nil {
+				return err
+			}
+		}
+		mode := storageMode{ID: 1}
+		if err := tx.Take(&mode).Error; err != nil {
+			return err
+		}
+		if mode.Shared != (db.namespace != "") {
+			return errors.New("database mode does not match DATABASE_SHARED")
+		}
 		for _, model := range initialModels {
 			if !migrator.HasTable(model) {
 				if err := migrator.CreateTable(model); err != nil {
@@ -128,19 +156,19 @@ func unexpired(at time.Time) clause.Gt { return clause.Gt{Column: "expires_at", 
 
 func (db *store) putClient(ctx context.Context, c client) error {
 	return db.orm.WithContext(ctx).Create(&oauthClient{
-		ID: c.id, Name: c.name, Redirects: c.redirects, AuthMethod: c.method, SecretHash: c.secretHash, Refresh: c.refresh,
+		ID: db.namespace + c.id, Name: c.name, Redirects: c.redirects, AuthMethod: c.method, SecretHash: c.secretHash, Refresh: c.refresh,
 	}).Error
 }
 
 func (db *store) client(ctx context.Context, id string) (client, error) {
-	row := oauthClient{ID: id}
+	row := oauthClient{ID: db.namespace + id}
 	err := db.orm.WithContext(ctx).Take(&row).Error
-	return client{id: row.ID, name: row.Name, redirects: row.Redirects, method: row.AuthMethod,
+	return client{id: id, name: row.Name, redirects: row.Redirects, method: row.AuthMethod,
 		secretHash: row.SecretHash, refresh: row.Refresh}, err
 }
 
 func (db *store) cachedDocument(ctx context.Context, key string) ([]byte, error) {
-	row := cimdCacheEntry{ID: key}
+	row := cimdCacheEntry{ID: db.namespace + key}
 	err := db.orm.WithContext(ctx).Where(unexpired(time.Now())).Take(&row).Error
 	return row.Document, err
 }
@@ -148,7 +176,7 @@ func (db *store) cachedDocument(ctx context.Context, key string) ([]byte, error)
 func (db *store) cacheDocument(ctx context.Context, key string, body []byte, seconds int) error {
 	return db.orm.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"document", "expires_at"}),
-	}).Create(&cimdCacheEntry{ID: key, Document: body, ExpiresAt: time.Now().Add(time.Duration(seconds) * time.Second)}).Error
+	}).Create(&cimdCacheEntry{ID: db.namespace + key, Document: body, ExpiresAt: time.Now().Add(time.Duration(seconds) * time.Second)}).Error
 }
 
 func (db *store) startSession(ctx context.Context, s browserSession) error {
@@ -223,7 +251,7 @@ func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, red
 		}
 		if grant.FamilyID != "" {
 			reused = true
-			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Update("revoked", true).Error
+			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Where(map[string]any{"issuer": issuer, "resource": resource, "client_id": id}).Update("revoked", true).Error
 		}
 		family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource, Subject: grant.Subject,
 			ExpiresAt: now.Add(15 * time.Minute)}
@@ -389,7 +417,7 @@ func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool,
 	allowed := false
 	err := db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
-		rate := rateLimit{Bucket: bucket, WindowStart: now}
+		rate := rateLimit{Bucket: db.namespace + bucket, WindowStart: now}
 		// Return the current row under a write lock, including for a new bucket.
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "bucket"}}, DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
@@ -411,11 +439,30 @@ func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool,
 func (db *store) cleanup(ctx context.Context) error {
 	return db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
-		for _, model := range []any{&tokenFamily{}, &accessToken{}, &authorizationCode{}, &browserSessionRow{}, &cimdCacheEntry{}} {
-			if err := tx.Where(clause.Lte{Column: "expires_at", Value: now}).Delete(model).Error; err != nil {
+		expired := clause.Lte{Column: "expires_at", Value: now}
+		bound := tx
+		access := tx
+		cache := tx
+		rates := tx
+		if db.namespace != "" {
+			binding := map[string]any{"issuer": db.issuer, "resource": db.resource}
+			bound = tx.Where(binding)
+			families := tx.Model(&tokenFamily{}).Select("id").Where(binding)
+			access = tx.Where(clause.Expr{SQL: "? IN (?)", Vars: []any{clause.Column{Name: "family"}, families}})
+			cache = tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"})
+			rates = tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"})
+		}
+		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}} {
+			if err := bound.Session(&gorm.Session{}).Where(expired).Delete(model).Error; err != nil {
 				return err
 			}
 		}
-		return tx.Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
+		if err := access.Where(expired).Delete(&accessToken{}).Error; err != nil {
+			return err
+		}
+		if err := cache.Where(expired).Delete(&cimdCacheEntry{}).Error; err != nil {
+			return err
+		}
+		return rates.Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
 	})
 }

@@ -248,9 +248,18 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := bearer(r)
+	keys := r.Header.Values(apiKeyHeader)
+	if len(keys) > 0 && len(r.Header.Values("Authorization")) > 0 {
+		http.Error(w, "Supply one MCP credential", http.StatusBadRequest)
+		return
+	}
 	authorized := false
 	var identity upstreamIdentity
-	if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
+	if s.cfg.upstreamAuth != "" && len(keys) == 1 && len(keys[0]) <= 512 && bearerToken.MatchString(keys[0]) {
+		// The upstream authorizes this credential before running any MCP method.
+		authorized = true
+		identity.apiKey = keys[0]
+	} else if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
 		if !s.databaseReady(w, r) {
 			return
 		}
@@ -267,11 +276,11 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		authorized = family.ID != ""
 		identity = upstreamIdentity{principal: url.PathEscape(family.Subject), grantID: family.ID}
 	}
+	challenge := `Bearer resource_metadata="` + s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + metadataPath(s.cfg.resourceURL) + `", scope="` + scope + `"`
+	if token != "" || len(r.Header.Values("Authorization")) != 0 || len(keys) != 0 {
+		challenge += `, error="invalid_token"`
+	}
 	if !authorized {
-		challenge := `Bearer resource_metadata="` + s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + metadataPath(s.cfg.resourceURL) + `", scope="` + scope + `"`
-		if token != "" || r.Header.Get("Authorization") != "" {
-			challenge += `, error="invalid_token"`
-		}
 		w.Header().Set("WWW-Authenticate", challenge)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
@@ -298,7 +307,9 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(body))
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
-	if len(s.cfg.grantStatusDigest) > 0 {
+	if len(s.cfg.grantStatusDigest) > 0 || s.cfg.upstreamAuth != "" {
+		identity.authToken = s.cfg.upstreamAuth
+		identity.challenge = challenge
 		r = r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity))
 	}
 	s.proxy.ServeHTTP(w, r)
@@ -324,13 +335,21 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 				case "Accept", "Accept-Encoding", "Content-Type", "Content-Encoding", "Last-Event-Id", "Origin":
 				default:
 					// Keep the Streamable HTTP protocol headers and their MCP extensions.
-					if !strings.HasPrefix(key, "Mcp-") || strings.HasPrefix(key, "Mcp-Auth-") {
+					if !strings.HasPrefix(key, "Mcp-") || strings.HasPrefix(key, "Mcp-Auth-") || key == apiKeyHeader {
 						p.Out.Header.Del(key)
 					}
 				}
 			}
 			if identity, ok := p.In.Context().Value(identityContextKey{}).(upstreamIdentity); ok {
-				p.Out.Header.Set(principalHeader, identity.principal)
+				if identity.authToken != "" {
+					p.Out.Header.Set(upstreamHeader, identity.authToken)
+				}
+				if identity.apiKey != "" {
+					p.Out.Header.Set("Authorization", "Bearer "+identity.apiKey)
+				}
+				if identity.principal != "" {
+					p.Out.Header.Set(principalHeader, identity.principal)
+				}
 				if identity.grantID != "" {
 					p.Out.Header.Set(grantHeader, identity.grantID)
 				}
@@ -347,9 +366,14 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 			}
 			for _, headers := range []http.Header{r.Header, r.Trailer} {
 				for key := range headers {
-					if strings.HasPrefix(key, "Mcp-Auth-") {
+					if strings.HasPrefix(key, "Mcp-Auth-") || key == apiKeyHeader || key == "Authorization" {
 						headers.Del(key)
 					}
+				}
+			}
+			if r.Request != nil && r.StatusCode == http.StatusUnauthorized {
+				if identity, ok := r.Request.Context().Value(identityContextKey{}).(upstreamIdentity); ok && identity.authToken != "" {
+					r.Header.Set("WWW-Authenticate", identity.challenge)
 				}
 			}
 			return nil

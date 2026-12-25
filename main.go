@@ -37,7 +37,7 @@ func run(ctx context.Context, args []string, get func(string) string, input io.R
 		return err
 	}
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
-	db, err := openStore(startup, cfg.database)
+	db, err := openConfiguredStore(startup, cfg)
 	cancel()
 	if err != nil {
 		return errors.New("database connection or migration failed")

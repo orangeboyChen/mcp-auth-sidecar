@@ -4,6 +4,8 @@ services:
       context: ..
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      DATABASE_SHARED: ${DATABASE_SHARED:-false}
+      UPSTREAM_AUTH_TOKEN: ${UPSTREAM_AUTH_TOKEN:-}
       ISSUER_URL: ${ISSUER_URL:?Set ISSUER_URL in .env}
       RESOURCE_URL: ${RESOURCE_URL:?Set RESOURCE_URL in .env}
       ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?Set ADMIN_PASSWORD_HASH in .env}

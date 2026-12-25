@@ -22,6 +22,7 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `DATABASE_URL` | Required | PostgreSQL URL, including explicit `sslmode`. Use `verify-full` with a trusted database CA in production. `disable` is available for isolated development. |
 | `ISSUER_URL` | Required | Canonical public HTTPS issuer, for example `https://mcp.example.com` or `https://mcp.example.com/auth`. Omit the trailing slash. |
 | `RESOURCE_URL` | Required | Canonical public HTTPS MCP endpoint, for example `https://mcp.example.com/mcp`. Match the client connection URL, including any trailing slash in the resource path. |
+| `DATABASE_SHARED` | `false` | Enable on every sidecar using the dedicated shared authentication database. State is bound to the exact issuer and resource pair. |
 | `UPSTREAM_URL` | `http://127.0.0.1:3000/mcp` | Private MCP endpoint. For a standalone service, use an administrator-controlled private HTTP or HTTPS address. |
 | `LISTEN_ADDR` | `:8080` | Private HTTP bind address. |
 | `ADMIN_USERNAME` | `admin` | Local administrator username. |
@@ -29,6 +30,7 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `ENABLE_DCR` | `true` | Advertise and accept RFC 7591 dynamic client registration. Turn this off after registration if all clients already have a client ID. |
 | `MAX_REQUEST_BYTES` | `8388608` | Maximum inbound MCP request body, up to 64 MiB. |
 | `STATIC_BEARER_TOKEN` | Disabled | Independent static credential for trusted clients that can set an Authorization header. Supply a randomly generated, URL-safe value of at least 32 characters. |
+| `UPSTREAM_AUTH_TOKEN` | Disabled | Dedicated proxy-to-application secret. Enables authenticated upstream identity and explicit `Mcp-Api-Key` forwarding. Requires loopback HTTP or HTTPS. |
 | `UPSTREAM_GRANT_STATUS_TOKEN` | Disabled | Enables trusted upstream identity headers and authenticates the grant status endpoint. Use an independent, randomly generated Bearer credential of at least 32 characters. |
 | `REFRESH_TOKEN_TTL` | `720h` | Grant lifetime in fixed mode or idle window in sliding mode. Use a Go duration of at least one second. |
 | `REFRESH_TOKEN_SLIDING` | `false` | Allow a successful refresh rotation to extend the grant idle window. |
@@ -90,7 +92,24 @@ Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `op
 
 ## Upstream identity and event subscriptions
 
-Set `UPSTREAM_GRANT_STATUS_TOKEN` on the sidecar and give that same independent secret to the upstream backend for status checks. Enable this feature only when the upstream accepts traffic exclusively from the sidecar. Use Pod loopback in a sidecar deployment or restrict the upstream with network controls in a standalone deployment. When possible, route the grant status endpoint only on that private network.
+Set `UPSTREAM_GRANT_STATUS_TOKEN` on the sidecar and give that same independent secret to the upstream backend for status checks. Route the status endpoint only on the private network when possible.
+
+When the upstream also serves public routes, configure a different secret as
+`UPSTREAM_AUTH_TOKEN`. The proxy adds it as `Mcp-Auth-Upstream-Token` after
+removing inbound `Mcp-Auth-*` headers. Accept OAuth identity only with this
+secret, then verify the exact configured owner principal. Use a unique
+credential per service and an HTTP loopback or HTTPS upstream. An existing
+upstream that relies on network isolation can continue using
+`UPSTREAM_GRANT_STATUS_TOKEN` alone.
+
+A client can explicitly send `Mcp-Api-Key: <business key>` to the sidecar when
+`UPSTREAM_AUTH_TOKEN` is set. The proxy delivers the key to the app as
+`Authorization: Bearer <business key>` with no OAuth principal or grant. The app
+must validate the key with its existing authenticator. A request supplying both
+this header and `Authorization` is rejected. An unrecognized OAuth bearer
+token is never forwarded. Discovery challenges on a proxied 401 refer to the
+public resource. Existing `STATIC_BEARER_TOKEN` deployments keep their
+current behavior.
 
 On authenticated MCP requests, the sidecar sets `Mcp-Auth-Principal` to a percent-encoded opaque principal and `Mcp-Auth-Grant-Id` to an opaque OAuth grant identifier. The grant ID remains stable through refresh rotation and changes on new authorization. Namespace principals by the configured sidecar issuer if an upstream serves several sidecars. New OIDC principals also include the provider issuer. Static Bearer requests carry the principal `static` and have no grant ID. Treat caller-supplied identity headers as untrusted. The proxy strips the entire `Mcp-Auth-*` request namespace before setting either header.
 
@@ -162,3 +181,22 @@ CI runs source and PostgreSQL checks and runs Docker smoke tests on native Linux
 - [PKCE (RFC 7636)](https://www.rfc-editor.org/rfc/rfc7636), [Resource Indicators (RFC 8707)](https://www.rfc-editor.org/rfc/rfc8707), and [Token Revocation (RFC 7009)](https://www.rfc-editor.org/rfc/rfc7009)
 
 When configuring OIDC, at least one exact subject or verified email is required. Email matching is opt-in, case-sensitive, and requires an affirmative signed `email_verified` claim. Grant identity remains the verified issuer and subject. If no password hash is configured, local login is disabled both in the UI and at the endpoint.
+
+
+## Dedicated shared database
+
+Set `DATABASE_SHARED=true` and point each sidecar at the same new PostgreSQL
+database. Keep the exact same `ISSUER_URL` and `RESOURCE_URL` values on all
+replicas of a service. Assign a different pair to every distinct protected
+resource. All replicas share one set of tables and serialize schema creation.
+Browser sessions, authorization codes and grants retain the issuer and resource
+binding. Access and refresh tokens inherit that binding from their family.
+Registered clients, CIMD cache entries and rate-limit buckets use keys scoped to
+the pair. Expiry cleanup runs within the same scope.
+
+The database marker rejects sharing-mode mismatches in binaries that support
+this option. Only deploy shared-capable binaries against the shared database.
+PostgreSQL credentials are trusted for the entire authentication database.
+Provision a dedicated role with access to this database and keep its credentials
+away from the business containers. For cutover, rollback and retirement, see
+[the deployment guide](docs/shared-database-cutover.md).

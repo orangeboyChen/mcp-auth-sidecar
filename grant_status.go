@@ -14,11 +14,16 @@ const (
 	grantStatusPath = "/_sidecar/grant-status"
 	principalHeader = "Mcp-Auth-Principal"
 	grantHeader     = "Mcp-Auth-Grant-Id"
+	upstreamHeader  = "Mcp-Auth-Upstream-Token"
+	apiKeyHeader    = "Mcp-Api-Key"
 )
 
 type upstreamIdentity struct {
 	principal string
 	grantID   string
+	apiKey    string
+	authToken string
+	challenge string
 }
 
 type identityContextKey struct{}

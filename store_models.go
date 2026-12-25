@@ -12,6 +12,13 @@ type schemaLock struct {
 
 func (schemaLock) TableName() string { return "sidecar_schema_lock" }
 
+type storageMode struct {
+	ID     int16 `gorm:"primaryKey;autoIncrement:false"`
+	Shared bool  `gorm:"not null"`
+}
+
+func (storageMode) TableName() string { return "sidecar_storage_mode" }
+
 type oauthClient struct {
 	ID         string         `gorm:"primaryKey"`
 	Name       string         `gorm:"not null"`

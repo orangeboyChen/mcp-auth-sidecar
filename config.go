@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"net/mail"
 	"net/netip"
 	"net/url"
@@ -22,6 +23,8 @@ type config struct {
 	password                                     []byte
 	staticDigest                                 []byte
 	grantStatusDigest                            []byte
+	upstreamAuth                                 string
+	sharedDatabase                               bool
 	refresh                                      refreshPolicy
 	maxBody                                      int64
 	dcr                                          bool
@@ -83,6 +86,20 @@ func loadConfig(get func(string) string) (config, error) {
 			return cfg, errors.New("UPSTREAM_GRANT_STATUS_TOKEN must be an independent Bearer credential of 32 through 512 characters")
 		}
 		cfg.grantStatusDigest = digestBytes(token)
+	}
+	if token := get("UPSTREAM_AUTH_TOKEN"); token != "" {
+		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) ||
+			equalSecret(token, get("STATIC_BEARER_TOKEN")) || equalSecret(token, get("UPSTREAM_GRANT_STATUS_TOKEN")) {
+			return cfg, errors.New("UPSTREAM_AUTH_TOKEN must be an independent Bearer credential of 32 through 512 characters")
+		}
+		if cfg.upstream.Scheme != "https" && !net.ParseIP(cfg.upstream.Hostname()).IsLoopback() {
+			return cfg, errors.New("UPSTREAM_AUTH_TOKEN requires an HTTPS or loopback HTTP upstream")
+		}
+		cfg.upstreamAuth = token
+	}
+	cfg.sharedDatabase, err = strconv.ParseBool(value("DATABASE_SHARED", "false"))
+	if err != nil {
+		return cfg, errors.New("DATABASE_SHARED must be a boolean")
 	}
 	cfg.refresh.idle, err = time.ParseDuration(value("REFRESH_TOKEN_TTL", "720h"))
 	if err != nil || cfg.refresh.idle < time.Second {
