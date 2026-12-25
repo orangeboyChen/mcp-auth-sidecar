@@ -55,23 +55,26 @@ var _ = Describe("redacted outbound diagnostics", func() {
 	It("reports upstream transport and stream failures without writing supplied error text", func(ctx SpecContext) {
 		db := integrationDB(ctx)
 		cfg := fixtureConfig("http://synthetic-upstream.example.test/private-resource")
-		cfg.staticDigest = digestBytes(fixtureStatic)
 		s := newServer(cfg, db)
 		var logs bytes.Buffer
 		logger := log.New(&logs, "", 0)
-		s.proxy = newProxy(cfg.upstream, logger)
+		s.proxy = newProxy(cfg, logger)
 		s.proxy.Transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return nil, &url.Error{Op: "Get", URL: "https://synthetic-upstream.example.test/private-resource?token=secret-value",
 				Err: context.DeadlineExceeded}
 		})
 		ts, h := site(s)
-		response := request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+fixtureStatic)
+		id, _ := registerFixture(h, ts.URL, "none")
+		verifier := randomValue()
+		code := approve(h, ts.URL, startLogin(h, ts.URL, authorizeFields(id, verifier))).Query().Get("code")
+		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
+		response := request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access)
 		Expect(response.StatusCode).To(Equal(502))
 		Expect(bodyOf(response)).To(ContainSubstring("MCP upstream unavailable"))
 		Expect(logs.String()).To(ContainSubstring("MCP upstream request failed reason=timeout"))
 		s.proxy.ErrorLog.Print(errors.New("synthetic-private-stream-failure"))
 		Expect(logs.String()).To(ContainSubstring("reason=stream_io"))
-		for _, fragment := range []string{"private-resource", "secret-value", "synthetic-private-stream-failure", fixtureStatic} {
+		for _, fragment := range []string{"private-resource", "secret-value", "synthetic-private-stream-failure", pair.Access} {
 			Expect(logs.String()).NotTo(ContainSubstring(fragment))
 		}
 	})

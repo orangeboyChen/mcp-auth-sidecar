@@ -49,8 +49,9 @@ var _ = Describe("refresh grant lifetime policy", func() {
 		}).Error).To(Succeed())
 		capped := pairFrom(post(peer, second.URL, "/auth/token", refreshFields(id, rotated.Refresh)))
 		Expect(capped.ExpiresIn).To(BeNumerically("<=", 300))
-		active, err := db.activeGrant(ctx, initial.ID, cfg.issuer, cfg.resource)
+		active, err := db.accessGrant(ctx, capped.Access, cfg.issuer, cfg.resource)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(active.ID).To(Equal(initial.ID))
 		Expect(active.ExpiresAt.Equal(capTime)).To(BeTrue())
 
 		replay := post(browser, entry.URL, "/auth/token", refreshFields(id, rotated.Refresh))

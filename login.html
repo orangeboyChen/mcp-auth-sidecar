@@ -24,23 +24,13 @@
     </details>
   </section>
   {{if .Loopback}}<p class="notice">Only continue if you started this request in the local client. Another application on this device can claim the redirect address.</p>{{end}}
-  {{if .OIDC}}<form method="post" action="{{.OIDC}}" class="action">
+  <form method="post" action="{{.OIDC}}" class="action">
     <input type="hidden" name="session" value="{{.ID}}">
     <button type="submit" class="primary">Continue with OAuth provider <span aria-hidden="true">→</span></button>
-  </form>{{end}}
-  {{if .LocalLogin}}
-    {{if .BadPassword}}<p class="error" role="alert">The username or password was incorrect.</p>{{end}}
-    <form method="post" action="{{.Login}}" class="local">
-      <input type="hidden" name="session" value="{{.ID}}">
-      {{if .OIDC}}<p class="alternate">Alternative sign-in</p>{{end}}
-      <label>Username <input name="username" autocomplete="username" required></label>
-      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-      <button name="action" value="allow" type="submit" class="{{if .OIDC}}secondary{{else}}primary{{end}}">Sign in and authorize</button>
-    </form>
-  {{end}}
-  <form method="post" action="{{.Login}}" class="action">
+  </form>
+  <form method="post" action="{{.Deny}}" class="action">
     <input type="hidden" name="session" value="{{.ID}}">
-    <button name="action" value="deny" type="submit" class="secondary">Deny access</button>
+    <button type="submit" class="secondary">Deny access</button>
   </form>
   <footer>Only authorize a request you recognize.</footer>
 </main>

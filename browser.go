@@ -8,8 +8,6 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed login.html
@@ -50,31 +48,24 @@ func (s *server) beginBrowser(w http.ResponseWriter, r *http.Request, c client, 
 	}
 	http.SetCookie(w, &http.Cookie{Name: browserCookie, Value: browser, Path: "/", HttpOnly: true,
 		Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
-	s.renderLogin(w, session, false)
+	s.renderLogin(w, session)
 }
 
-func (s *server) renderLogin(w http.ResponseWriter, session browserSession, badPassword bool) {
+func (s *server) renderLogin(w http.ResponseWriter, session browserSession) {
 	target, _ := url.Parse(session.redirect)
-	oidc := ""
-	if s.cfg.oidcIssuer != "" {
-		oidc = s.cfg.issuerURL.Path + "/oidc/start"
-	}
 	// Browsers can apply form-action to redirect chains. These same-origin forms
 	// may redirect to a registered client callback or the configured OIDC provider.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-"+loginStyleHash()+"'")
 	// Preserve the Origin header on form submissions while keeping the consent URL out of the referrer.
 	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if badPassword {
-		w.WriteHeader(http.StatusUnauthorized)
-	}
 	_ = loginPage.Execute(w, struct {
-		Name, Client, Resource, Redirect, Host, Login, OIDC, ID string
-		Loopback, BadPassword, LocalLogin                       bool
-		Style                                                   template.CSS
+		Name, Client, Resource, Redirect, Host, Deny, OIDC, ID string
+		Loopback                                               bool
+		Style                                                  template.CSS
 	}{session.name, session.client, s.cfg.resource, session.redirect, target.Host,
-		s.cfg.issuerURL.Path + "/login", oidc, session.id, loopbackHost(target.Hostname()), badPassword,
-		len(s.cfg.password) > 0, template.CSS(loginCSS)})
+		s.cfg.issuerURL.Path + "/deny", s.cfg.issuerURL.Path + "/oidc/start", session.id,
+		loopbackHost(target.Hostname()), template.CSS(loginCSS)})
 }
 
 func (s *server) findSession(w http.ResponseWriter, r *http.Request, id string) (browserSession, bool) {
@@ -95,50 +86,25 @@ func (s *server) findSession(w http.ResponseWriter, r *http.Request, id string) 
 	return session, true
 }
 
-func (s *server) browserForm(w http.ResponseWriter, r *http.Request) (url.Values, browserSession, bool) {
+func (s *server) browserForm(w http.ResponseWriter, r *http.Request) (browserSession, bool) {
 	if !originAllowed(r, s.cfg.issuerURL) {
 		http.Error(w, "Origin not allowed", http.StatusForbidden)
-		return nil, browserSession{}, false
+		return browserSession{}, false
 	}
 	f, ok := readForm(w, r)
 	if !ok {
-		return nil, browserSession{}, false
+		return browserSession{}, false
 	}
-	session, ok := s.findSession(w, r, f.Get("session"))
-	return f, session, ok
+	return s.findSession(w, r, f.Get("session"))
 }
 
-func (s *server) login(w http.ResponseWriter, r *http.Request) {
-	f, session, ok := s.browserForm(w, r)
+func (s *server) deny(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.browserForm(w, r)
 	if !ok {
 		return
 	}
 	session.oidcState = ""
-	switch f.Get("action") {
-	case "deny":
-		s.finishBrowser(w, r, session, "")
-	case "allow":
-		if len(s.cfg.password) == 0 {
-			oauthError(w, http.StatusUnauthorized, "access_denied")
-			return
-		}
-		if !s.throttle(w, r, "local-login", 6, 18) {
-			return
-		}
-		username, password := f.Get("username"), f.Get("password")
-		if len(password) > 72 || len(password) == 0 {
-			s.renderLogin(w, session, true)
-			return
-		}
-		err := bcrypt.CompareHashAndPassword(s.cfg.password, []byte(password))
-		if !equalSecret(username, s.cfg.username) || err != nil {
-			s.renderLogin(w, session, true)
-			return
-		}
-		s.finishBrowser(w, r, session, "local:"+s.cfg.username)
-	default:
-		oauthError(w, http.StatusBadRequest, "invalid_request")
-	}
+	s.finishBrowser(w, r, session, "")
 }
 
 func (s *server) finishBrowser(w http.ResponseWriter, r *http.Request, session browserSession, subject string) {

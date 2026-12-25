@@ -3,13 +3,14 @@ from http.cookies import SimpleCookie
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 class KeepRedirect(HTTPRedirectHandler):
@@ -21,7 +22,7 @@ BASE = os.environ["SMOKE_BASE_URL"]
 ISSUER = "https://smoke.example.test/auth"
 RESOURCE = "https://smoke.example.test/mcp"
 REDIRECT = "http://127.0.0.1:49158/callback"
-OPENER = build_opener(KeepRedirect())
+OPENER = build_opener(ProxyHandler({}), KeepRedirect())
 
 
 def request(path, payload=None, *, form=False, headers=None):
@@ -87,7 +88,7 @@ def main():
     status, headers, _ = invoke()
     check("unauthorized request and metadata challenge", status == 401 and
           "resource_metadata" in headers.get("WWW-Authenticate", ""))
-    wait_for("loopback MCP with static authentication", lambda: proxied(invoke(os.environ["SMOKE_STATIC_TOKEN"])))
+    check("the upstream key cannot authenticate at the sidecar", invoke(os.environ["UPSTREAM_API_KEY"])[0] == 401)
 
     status, _, raw = request("/.well-known/oauth-protected-resource/mcp")
     check("protected resource metadata", status == 200 and json.loads(raw)["resource"] == RESOURCE)
@@ -113,12 +114,22 @@ def main():
     check("browser consent", status == 200 and session is not None)
     cookie = SimpleCookie(headers["Set-Cookie"])["__Host-mcp-auth"]
     check("secure browser cookie", cookie["secure"] and cookie["httponly"])
-    # Docker exposes the trusted ingress hop for this synthetic test only.
-    status, headers, _ = request("/auth/login", {
-        "action": "allow", "session": session[1].decode(), "username": "admin",
-        "password": os.environ["SMOKE_ADMIN_PASSWORD"],
-    }, form=True, headers={"Cookie": f"{cookie.key}={cookie.value}", "Origin": "https://smoke.example.test"})
-    check("local login consent", status == 303)
+    browser_cookie = {"Cookie": f"{cookie.key}={cookie.value}"}
+    status, headers, _ = request("/auth/oidc/start", {
+        "session": session[1].decode(),
+    }, form=True, headers=browser_cookie | {"Origin": "https://smoke.example.test"})
+    check("redirect to external OIDC provider", status == 303)
+    location = urlsplit(headers["Location"])
+    check("provider authorization URL", location.netloc == "127.0.0.1:3443" and location.path == "/authorize")
+    provider = parse_qs(location.query)
+    check("OIDC PKCE", provider.get("code_challenge_method") == ["S256"])
+    # Simulate a browser returning from the fixture provider with a code
+    # bound to the nonce and PKCE challenge in the authorization request.
+    code = provider["nonce"][0] + "." + provider["code_challenge"][0]
+    status, headers, _ = request("/auth/oidc/callback?" + urlencode({
+        "state": provider["state"][0], "code": code,
+    }), headers=browser_cookie)
+    check("verified OIDC callback", status == 303)
     query = parse_qs(urlsplit(headers["Location"]).query)
     check("issuer and state in authorization response", query.get("iss") == [ISSUER] and query.get("state") == [state])
     exchange = {
@@ -131,22 +142,36 @@ def main():
     check("OAuth token exchange", status == 200)
     pair = json.loads(raw)
     check("OAuth-authenticated MCP call", proxied(invoke(pair["access_token"])))
-    status, _, _ = request("/auth/revoke", {"client_id": client_id, "token": pair["refresh_token"]}, form=True)
-    check("revocation prevents subsequent access", status == 200 and invoke(pair["access_token"])[0] == 401)
-    print("Native container smoke passed for static Bearer, OAuth PKCE, loopback MCP, and revocation.")
+    status, _, raw = request("/auth/token", {
+        "grant_type": "refresh_token", "client_id": client_id,
+        "refresh_token": pair["refresh_token"], "resource": RESOURCE,
+    }, form=True)
+    check("refresh works", status == 200)
+    pair = json.loads(raw)
+    Path(os.environ["SMOKE_TOKEN_FILE"]).write_text(json.dumps({"client_id": client_id, **pair}))
+    print("Native container smoke passed for OIDC, OAuth PKCE, and upstream Bearer authentication.")
+
+
+def smoke_pair():
+    return json.loads(Path(os.environ["SMOKE_TOKEN_FILE"]).read_text())
 
 
 def check_database_outage():
     wait_for("readiness to reject the database outage", lambda: request("/readyz")[0] == 503)
     check("liveness survives a database outage", request("/healthz")[0] == 204)
     check("anonymous access stays blocked", invoke()[0] == 401)
-    check("static Bearer fails closed", invoke(os.environ["SMOKE_STATIC_TOKEN"])[0] == 503)
+    check("OAuth access fails closed", invoke(smoke_pair()["access_token"])[0] == 503)
 
 
 def check_database_recovery():
     wait_for("database recovery", lambda: request("/readyz")[0] == 204)
-    check("static Bearer recovers", proxied(invoke(os.environ["SMOKE_STATIC_TOKEN"])))
-    print("Native container smoke passed for database outage and recovery.")
+    pair = smoke_pair()
+    check("OAuth access recovers", proxied(invoke(pair["access_token"])))
+    status, _, _ = request("/auth/revoke", {
+        "client_id": pair["client_id"], "token": pair["refresh_token"],
+    }, form=True)
+    check("revocation prevents subsequent access", status == 200 and invoke(pair["access_token"])[0] == 401)
+    print("Native container smoke passed for database outage, recovery, and revocation.")
 
 
 if __name__ == "__main__":

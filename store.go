@@ -21,8 +21,9 @@ var (
 )
 
 type store struct {
-	orm  *gorm.DB
-	pool *sql.DB
+	orm                         *gorm.DB
+	pool                        *sql.DB
+	issuer, resource, namespace string
 }
 
 type client struct {
@@ -44,7 +45,8 @@ type tokenPair struct {
 	Scope     string `json:"scope"`
 }
 
-func openStore(ctx context.Context, dsn string) (*store, error) {
+func openConfiguredStore(ctx context.Context, cfg config) (*store, error) {
+	dsn := cfg.database
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return nil, errors.New("DATABASE_URL must be a PostgreSQL URL")
@@ -74,7 +76,8 @@ func openStore(ctx context.Context, dsn string) (*store, error) {
 	pool.SetMaxOpenConns(12)
 	pool.SetMaxIdleConns(4)
 	pool.SetConnMaxIdleTime(5 * time.Minute)
-	db := &store{orm: orm, pool: pool}
+	db := &store{orm: orm, pool: pool, issuer: cfg.issuer, resource: cfg.resource,
+		namespace: digest(cfg.issuer+"\x00"+cfg.resource) + ":"}
 	if err := db.migrate(ctx); err != nil {
 		_ = pool.Close()
 		return nil, err
@@ -128,19 +131,19 @@ func unexpired(at time.Time) clause.Gt { return clause.Gt{Column: "expires_at", 
 
 func (db *store) putClient(ctx context.Context, c client) error {
 	return db.orm.WithContext(ctx).Create(&oauthClient{
-		ID: c.id, Name: c.name, Redirects: c.redirects, AuthMethod: c.method, SecretHash: c.secretHash, Refresh: c.refresh,
+		ID: db.namespace + c.id, Name: c.name, Redirects: c.redirects, AuthMethod: c.method, SecretHash: c.secretHash, Refresh: c.refresh,
 	}).Error
 }
 
 func (db *store) client(ctx context.Context, id string) (client, error) {
-	row := oauthClient{ID: id}
+	row := oauthClient{ID: db.namespace + id}
 	err := db.orm.WithContext(ctx).Take(&row).Error
-	return client{id: row.ID, name: row.Name, redirects: row.Redirects, method: row.AuthMethod,
+	return client{id: id, name: row.Name, redirects: row.Redirects, method: row.AuthMethod,
 		secretHash: row.SecretHash, refresh: row.Refresh}, err
 }
 
 func (db *store) cachedDocument(ctx context.Context, key string) ([]byte, error) {
-	row := cimdCacheEntry{ID: key}
+	row := cimdCacheEntry{ID: db.namespace + key}
 	err := db.orm.WithContext(ctx).Where(unexpired(time.Now())).Take(&row).Error
 	return row.Document, err
 }
@@ -148,7 +151,7 @@ func (db *store) cachedDocument(ctx context.Context, key string) ([]byte, error)
 func (db *store) cacheDocument(ctx context.Context, key string, body []byte, seconds int) error {
 	return db.orm.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"document", "expires_at"}),
-	}).Create(&cimdCacheEntry{ID: key, Document: body, ExpiresAt: time.Now().Add(time.Duration(seconds) * time.Second)}).Error
+	}).Create(&cimdCacheEntry{ID: db.namespace + key, Document: body, ExpiresAt: time.Now().Add(time.Duration(seconds) * time.Second)}).Error
 }
 
 func (db *store) startSession(ctx context.Context, s browserSession) error {
@@ -223,7 +226,7 @@ func (db *store) redeemCode(ctx context.Context, code, id, issuer, resource, red
 		}
 		if grant.FamilyID != "" {
 			reused = true
-			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Update("revoked", true).Error
+			return tx.Model(&tokenFamily{ID: grant.FamilyID}).Where(map[string]any{"issuer": issuer, "resource": resource, "client_id": id}).Update("revoked", true).Error
 		}
 		family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource, Subject: grant.Subject,
 			ExpiresAt: now.Add(15 * time.Minute)}
@@ -375,21 +378,11 @@ func (db *store) accessGrant(ctx context.Context, token, issuer, resource string
 	return access.Family, err
 }
 
-func (db *store) activeGrant(ctx context.Context, id, issuer, resource string) (tokenFamily, error) {
-	family := tokenFamily{ID: id}
-	err := db.orm.WithContext(ctx).Where(map[string]any{"issuer": issuer, "resource": resource, "revoked": false}).
-		Where(unexpired(time.Now())).Take(&family).Error
-	if errors.Is(err, errMissing) {
-		return tokenFamily{}, nil
-	}
-	return family, err
-}
-
 func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool, error) {
 	allowed := false
 	err := db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
-		rate := rateLimit{Bucket: bucket, WindowStart: now}
+		rate := rateLimit{Bucket: db.namespace + bucket, WindowStart: now}
 		// Return the current row under a write lock, including for a new bucket.
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "bucket"}}, DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
@@ -408,14 +401,31 @@ func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool,
 	return allowed && err == nil, err
 }
 
+func boundAccessTokens(tx *gorm.DB, binding map[string]any) *gorm.DB {
+	families := tx.Model(&tokenFamily{}).Select("id").Where(binding)
+	// GORM simplifies a one-value IN to equality unless the value is a slice.
+	// The nested slice keeps the PostgreSQL subquery a set.
+	return tx.Where(clause.IN{Column: clause.Column{Name: "family"}, Values: []any{[]any{families}}})
+}
+
 func (db *store) cleanup(ctx context.Context) error {
 	return db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
-		for _, model := range []any{&tokenFamily{}, &accessToken{}, &authorizationCode{}, &browserSessionRow{}, &cimdCacheEntry{}} {
-			if err := tx.Where(clause.Lte{Column: "expires_at", Value: now}).Delete(model).Error; err != nil {
+		expired := clause.Lte{Column: "expires_at", Value: now}
+		binding := map[string]any{"issuer": db.issuer, "resource": db.resource}
+		bound := tx.Where(binding)
+		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}} {
+			if err := bound.Session(&gorm.Session{}).Where(expired).Delete(model).Error; err != nil {
 				return err
 			}
 		}
-		return tx.Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
+		if err := boundAccessTokens(tx, binding).Where(expired).Delete(&accessToken{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"}).Where(expired).Delete(&cimdCacheEntry{}).Error; err != nil {
+			return err
+		}
+		return tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"}).
+			Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
 	})
 }

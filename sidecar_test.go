@@ -31,30 +31,26 @@ func TestSidecar(t *testing.T) {
 }
 
 const (
-	fixturePassword = "Example local password with sufficient length"
-	fixtureStatic   = "synthetic-static-bearer-token-000000000001"
 	fixtureRedirect = "http://127.0.0.1:40901/oauth/callback?source=fixture"
 	fixtureIssuer   = "https://sidecar.example.test/auth"
 	fixtureResource = "https://sidecar.example.test/mcp"
 )
 
-var fixtureHash string
-
-var _ = BeforeSuite(func() {
-	var out bytes.Buffer
-	Expect(hashPassword(strings.NewReader(fixturePassword+"\n"), &out)).To(Succeed())
-	fixtureHash = strings.TrimSpace(out.String())
-})
-
 func envFixture() map[string]string {
 	return map[string]string{
 		"DATABASE_URL": "postgres://test.invalid/test?sslmode=disable",
-		"ISSUER_URL":   fixtureIssuer, "RESOURCE_URL": fixtureResource, "ADMIN_PASSWORD_HASH": fixtureHash,
+		"ISSUER_URL":   fixtureIssuer, "RESOURCE_URL": fixtureResource, "ENABLE_DCR": "true",
+		"OIDC_ISSUER_URL": fixtureOIDCIssuer, "OIDC_CLIENT_ID": fixtureOIDCClient,
+		"OIDC_CLIENT_SECRET": "synthetic-fixture-secret", "OIDC_ALLOWED_SUBJECTS": "fixture-subject",
 	}
 }
 
 func lookup(env map[string]string) func(string) string {
 	return func(k string) string { return env[k] }
+}
+
+func openStore(ctx context.Context, dsn string) (*store, error) {
+	return openConfiguredStore(ctx, config{database: dsn, issuer: fixtureIssuer, resource: fixtureResource})
 }
 
 func integrationDB(ctx context.Context) *store {
@@ -86,6 +82,9 @@ func fixtureConfig(upstream string) config {
 }
 
 func site(s *server) (*httptest.Server, *http.Client) {
+	if s.cfg.oidcIssuer == fixtureOIDCIssuer {
+		s.oidcHTTP.Transport = oidcTransport{base: roundTripFunc(fixtureOIDCResponse)}
+	}
 	ts := httptest.NewTLSServer(s)
 	DeferCleanup(ts.Close)
 	jar, err := cookiejar.New(nil)
@@ -165,17 +164,18 @@ func startLogin(h *http.Client, base string, fields url.Values) string {
 	return match[1]
 }
 
-func localForm(session string) url.Values {
-	return url.Values{"session": {session}, "username": {"admin"}, "password": {fixturePassword}, "action": {"allow"}}
-}
-
 func approve(h *http.Client, base, session string) *url.URL {
-	response := post(h, base, "/auth/login", localForm(session), "Origin", "https://sidecar.example.test")
+	response := post(h, base, "/auth/oidc/start", url.Values{"session": {session}}, "Origin", "https://sidecar.example.test")
+	Expect(response.StatusCode).To(Equal(303))
+	location, err := response.Location()
+	Expect(err).NotTo(HaveOccurred())
+	q := location.Query()
+	callback := url.Values{"state": {q.Get("state")}, "code": {q.Get("nonce")}}
+	response = request(h, "GET", base+"/auth/oidc/callback?"+callback.Encode(), "", "")
 	Expect(response.StatusCode).To(Equal(303))
 	Expect(response.Header.Get("Referrer-Policy")).To(Equal("no-referrer"))
 	target, err := response.Location()
 	Expect(err).NotTo(HaveOccurred())
-	Expect(target.Query().Get("iss")).To(Equal(fixtureIssuer))
 	Expect(target.Query().Get("state")).To(Equal("state with + symbols & characters"))
 	Expect(target.Query().Get("source")).To(Equal("fixture"))
 	return target
@@ -335,10 +335,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		fields := authorizeFields(id, verifier)
 		fields.Set("resource", cfg.resource)
 		session := startLogin(h, ts.URL, fields)
-		response := post(h, ts.URL, "/auth/login", localForm(session), "Origin", "https://sidecar.example.test")
-		Expect(response.StatusCode).To(Equal(303))
-		target, err := response.Location()
-		Expect(err).NotTo(HaveOccurred())
+		target := approve(h, ts.URL, session)
 		Expect(target.Query().Get("iss")).To(Equal(cfg.issuer))
 		exchange := exchangeFields(id, verifier, target.Query().Get("code"))
 		exchange.Set("resource", strings.TrimSuffix(cfg.resource, "/"))
@@ -349,44 +346,34 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 			"Origin", "https://sidecar.example.test").StatusCode).To(Equal(202))
 	})
 
-	It("enforces browser binding, origin, session expiry, denial, and local login rate limits", func() {
+	It("enforces browser binding, origin, session expiry, denial, and OIDC rate limits", func() {
 		ts, h := site(newServer(cfg, db))
 		id, _ := registerFixture(h, ts.URL, "none")
 		q := authorizeFields(id, randomValue())
 		sid := startLogin(h, ts.URL, q)
-		Expect(post(h, ts.URL, "/auth/login", localForm(sid), "Origin", "https://elsewhere.test").StatusCode).To(Equal(403))
+		form := url.Values{"session": {sid}}
+		Expect(post(h, ts.URL, "/auth/oidc/start", form, "Origin", "https://elsewhere.test").StatusCode).To(Equal(403))
 		noCookie := *h
 		noCookie.Jar = nil
-		Expect(post(&noCookie, ts.URL, "/auth/login", localForm(sid)).StatusCode).To(Equal(400))
-		invalid := localForm(sid)
-		invalid.Set("action", "unknown")
-		Expect(post(h, ts.URL, "/auth/login", invalid).StatusCode).To(Equal(400))
-		invalid.Set("action", "allow")
-		invalid.Set("password", "incorrect fixture password")
-		response := post(h, ts.URL, "/auth/login", invalid)
-		Expect(response.StatusCode).To(Equal(401))
-		Expect(bodyOf(response)).To(ContainSubstring("password was incorrect"))
-		invalid.Set("password", "")
-		for range 5 {
-			Expect(post(h, ts.URL, "/auth/login", invalid).StatusCode).To(Equal(401))
+		Expect(post(&noCookie, ts.URL, "/auth/oidc/start", form).StatusCode).To(Equal(400))
+		for range 30 {
+			Expect(post(h, ts.URL, "/auth/oidc/start", form).StatusCode).To(Equal(303))
 		}
-		response = post(h, ts.URL, "/auth/login", localForm(sid), "X-Forwarded-For", "203.0.113.10")
+		response := post(h, ts.URL, "/auth/oidc/start", form, "X-Forwarded-For", "203.0.113.10")
 		Expect(response.StatusCode).To(Equal(429))
 		Expect(response.Header.Get("Retry-After")).To(Equal("60"))
 
-		denial := localForm(sid)
-		denial.Set("action", "deny")
-		response = post(h, ts.URL, "/auth/login", denial)
+		response = post(h, ts.URL, "/auth/deny", form)
 		Expect(response.StatusCode).To(Equal(303))
 		target, err := response.Location()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(target.Query().Get("error")).To(Equal("access_denied"))
 		Expect(target.Query().Get("iss")).To(Equal(fixtureIssuer))
 		Expect(target.Query().Get("state")).To(Equal(q.Get("state")))
-		Expect(post(h, ts.URL, "/auth/login", localForm(sid)).StatusCode).To(Equal(400))
+		Expect(post(h, ts.URL, "/auth/oidc/start", form).StatusCode).To(Equal(400))
 		expired := startLogin(h, ts.URL, q)
 		Expect(expireRows(ctx, db, &browserSessionRow{}, map[string]any{"id": digest(expired)})).To(Succeed())
-		Expect(post(h, ts.URL, "/auth/login", localForm(expired)).StatusCode).To(Equal(400))
+		Expect(post(h, ts.URL, "/auth/oidc/start", url.Values{"session": {expired}}).StatusCode).To(Equal(400))
 	})
 
 	It("continues browser consent, token exchange, and proxying after sidecar instances restart", func() {
@@ -546,7 +533,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(failures).To(ConsistOf(nil, nil))
 		Expect(allowed).To(ConsistOf(true, false))
 		expired := time.Now().Add(-2 * time.Minute)
-		Expect(replicas[0].orm.WithContext(ctx).Model(&rateLimit{Bucket: "shared-fixture-bucket"}).
+		Expect(replicas[0].orm.WithContext(ctx).Model(&rateLimit{Bucket: replicas[0].namespace + "shared-fixture-bucket"}).
 			Update("window_start", expired).Error).To(Succeed())
 		reset, err := replicas[1].allow(ctx, "shared-fixture-bucket", 1)
 		Expect(err).NotTo(HaveOccurred())
@@ -592,15 +579,15 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 			client: "fixture", name: "fixture", redirect: fixtureRedirect, challenge: challenge("proof"), refresh: true}
 		Expect(db.startSession(ctx, session)).To(Succeed())
 		code := randomValue()
-		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
-		Expect(db.finishSession(ctx, session, "local:admin", randomValue())).To(MatchError(errMissing))
+		Expect(db.finishSession(ctx, session, "fixture-subject", code)).To(Succeed())
+		Expect(db.finishSession(ctx, session, "fixture-subject", randomValue())).To(MatchError(errMissing))
 		Expect(expireRows(ctx, db, &authorizationCode{}, nil)).To(Succeed())
 		_, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"), cfg.refresh)
 		Expect(err).To(MatchError(errGrant))
 
 		Expect(db.startSession(ctx, session)).To(Succeed())
 		code = randomValue()
-		Expect(db.finishSession(ctx, session, "local:admin", code)).To(Succeed())
+		Expect(db.finishSession(ctx, session, "fixture-subject", code)).To(Succeed())
 		pair, err := db.redeemCode(ctx, code, "fixture", cfg.issuer, cfg.resource, "", challenge("proof"), cfg.refresh)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(expireRows(ctx, db, &accessToken{}, nil)).To(Succeed())
@@ -619,7 +606,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		}
 	})
 
-	It("accepts an explicitly configured static token and fails closed during database failures", func() {
+	It("requires a current OAuth token and fails closed during database failures", func() {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer GinkgoRecover()
 			Expect(r.Header.Get("Authorization")).To(BeEmpty())
@@ -627,15 +614,15 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		}))
 		DeferCleanup(upstream.Close)
 		cfg = fixtureConfig(upstream.URL)
-		disabled, h := site(newServer(cfg, db))
-		Expect(request(h, "POST", disabled.URL+"/mcp", "application/json", "{}", "Authorization", "Bearer "+fixtureStatic).StatusCode).To(Equal(401))
-		cfg.staticDigest = digestBytes(fixtureStatic)
 		ts, h := site(newServer(cfg, db))
-		header := []string{"Authorization", "bearer " + fixtureStatic}
-		Expect(request(h, "POST", ts.URL+"/mcp", "application/json", "{}", header...).StatusCode).To(Equal(202))
-		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+fixtureStatic, "Authorization", "Bearer "+fixtureStatic).StatusCode).To(Equal(401))
-		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer invalid token").StatusCode).To(Equal(401))
 		id, _ := registerFixture(h, ts.URL, "none")
+		verifier := randomValue()
+		code := approve(h, ts.URL, startLogin(h, ts.URL, authorizeFields(id, verifier))).Query().Get("code")
+		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
+		header := []string{"Authorization", "bearer " + pair.Access}
+		Expect(request(h, "POST", ts.URL+"/mcp", "application/json", "{}", header...).StatusCode).To(Equal(202))
+		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access, "Authorization", "Bearer "+pair.Access).StatusCode).To(Equal(401))
+		Expect(request(h, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer invalid token").StatusCode).To(Equal(401))
 		db.close()
 		Expect(request(h, "GET", ts.URL+"/healthz", "", "").StatusCode).To(Equal(204))
 		Expect(request(h, "GET", ts.URL+"/readyz", "", "").StatusCode).To(Equal(503))
@@ -656,10 +643,13 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		}))
 		DeferCleanup(upstream.Close)
 		cfg = fixtureConfig(upstream.URL)
-		cfg.staticDigest = digestBytes(fixtureStatic)
 		cfg.maxBody = 4
 		ts, h := site(newServer(cfg, db))
-		auth := []string{"Authorization", "Bearer " + fixtureStatic}
+		id, _ := registerFixture(h, ts.URL, "none")
+		verifier := randomValue()
+		code := approve(h, ts.URL, startLogin(h, ts.URL, authorizeFields(id, verifier))).Query().Get("code")
+		pair := pairFrom(post(h, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
+		auth := []string{"Authorization", "Bearer " + pair.Access}
 		Expect(request(h, "PUT", ts.URL+"/mcp", "", "", auth...).StatusCode).To(Equal(405))
 		Expect(request(h, "GET", ts.URL+"/%6dcp", "", "", auth...).StatusCode).To(Equal(404))
 		Expect(request(h, "GET", ts.URL+"/mcp?access_token=123", "", "", auth...).StatusCode).To(Equal(400))
@@ -723,12 +713,15 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(post(h, ts.URL, "/auth/token", url.Values{"client_id": {"a", "b"}}).StatusCode).To(Equal(400))
 		Expect(post(h, ts.URL, "/auth/token", url.Values{}, "Authorization", "Basic ****").StatusCode).To(Equal(400))
 		Expect(post(h, ts.URL, "/auth/token", url.Values{"client_secret": {"x"}}, "Authorization", "Basic YTpi").StatusCode).To(Equal(400))
-		cfg.dcr = false
-		off, client := site(newServer(cfg, db))
+		defaults := envFixture()
+		delete(defaults, "ENABLE_DCR")
+		defaultConfig, err := loadConfig(lookup(defaults))
+		Expect(err).NotTo(HaveOccurred())
+		off, client := site(newServer(defaultConfig, db))
 		Expect(request(client, "POST", off.URL+"/auth/register", "application/json", "{}").StatusCode).To(Equal(404))
 		Expect(bodyOf(request(client, "GET", off.URL+"/.well-known/oauth-authorization-server/auth", "", ""))).NotTo(ContainSubstring("registration_endpoint"))
-		Expect(request(client, "GET", off.URL+"/auth/oidc/callback", "", "").StatusCode).To(Equal(404))
-		Expect(request(client, "POST", off.URL+"/auth/oidc/start", "", "").StatusCode).To(Equal(404))
+		Expect(request(client, "GET", off.URL+"/auth/oidc/callback", "", "").StatusCode).To(Equal(400))
+		Expect(request(client, "POST", off.URL+"/auth/login", "", "").StatusCode).To(Equal(404))
 	})
 
 	It("starts the binary's HTTP lifecycle and reports database initialization failures without credentials", func() {
@@ -736,17 +729,17 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		env["DATABASE_URL"] = os.Getenv("TEST_DATABASE_URL")
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		Expect(err).NotTo(HaveOccurred())
-		env["LISTEN_ADDR"] = listener.Addr().String()
+		address := listener.Addr().String()
 		Expect(listener.Close()).To(Succeed())
 		started, stop := context.WithCancel(ctx)
 		DeferCleanup(stop)
 		result := make(chan error, 1)
 		go func() {
-			result <- run(started, nil, lookup(env), strings.NewReader(""), io.Discard, log.New(io.Discard, "", 0))
+			result <- run(started, nil, lookup(env), address, log.New(io.Discard, "", 0))
 		}()
 		httpClient := &http.Client{Timeout: time.Second}
 		Eventually(func() error {
-			response, err := httpClient.Get("http://" + env["LISTEN_ADDR"] + "/readyz")
+			response, err := httpClient.Get("http://" + address + "/readyz")
 			if err != nil {
 				return err
 			}
@@ -759,7 +752,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		stop()
 		Eventually(result).Should(Receive(BeNil()))
 		env["DATABASE_URL"] = "postgres://example.invalid/dummy?sslmode=prefer"
-		Expect(run(ctx, nil, lookup(env), strings.NewReader(""), io.Discard, log.Default())).To(MatchError("database connection or migration failed"))
+		Expect(run(ctx, nil, lookup(env), address, log.Default())).To(MatchError("database connection or migration failed"))
 
 		var logs bytes.Buffer
 		closed, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))

@@ -5,7 +5,7 @@ metadata:
 type: Opaque
 stringData:
   DATABASE_URL: "postgres://sidecar:REPLACE_WITH_URL_ENCODED_PASSWORD@postgres.database.svc:5432/sidecar?sslmode=verify-full"
-  ADMIN_PASSWORD_HASH: "REPLACE_WITH_BCRYPT_HASH"
+  OIDC_CLIENT_SECRET: "REPLACE_WITH_OIDC_CLIENT_SECRET"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -47,16 +47,22 @@ spec:
                 secretKeyRef:
                   name: mcp-auth-sidecar
                   key: DATABASE_URL
-            - name: ADMIN_PASSWORD_HASH
+            - name: OIDC_ISSUER_URL
+              value: https://identity.example.com
+            - name: OIDC_CLIENT_ID
+              value: REPLACE_WITH_OIDC_CLIENT_ID
+            - name: OIDC_ALLOWED_SUBJECTS
+              value: REPLACE_WITH_OIDC_SUBJECT
+            - name: OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: mcp-auth-sidecar
-                  key: ADMIN_PASSWORD_HASH
-            - name: UPSTREAM_GRANT_STATUS_TOKEN
+                  key: OIDC_CLIENT_SECRET
+            - name: UPSTREAM_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: mcp-auth-sidecar
-                  key: UPSTREAM_GRANT_STATUS_TOKEN
+                  key: UPSTREAM_API_KEY
                   optional: true
           securityContext:
             runAsNonRoot: true

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -29,7 +28,7 @@ type server struct {
 
 func newServer(cfg config, db *store) *server {
 	logger := log.Default()
-	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg.upstream, logger),
+	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg, logger),
 		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient()}
 }
 
@@ -58,14 +57,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if method(w, r, "GET") && s.databaseReady(w, r) {
 			w.WriteHeader(http.StatusNoContent)
 		}
-	case grantStatusPath:
-		if len(s.cfg.grantStatusDigest) == 0 {
-			http.NotFound(w, r)
-			return
-		}
-		if method(w, r, "POST") {
-			s.grantStatus(w, r)
-		}
 	case metadataPath(s.cfg.resourceURL):
 		if method(w, r, "GET") {
 			writeJSON(w, http.StatusOK, map[string]any{"resource": s.cfg.resource, "authorization_servers": []string{s.cfg.issuer},
@@ -79,23 +70,15 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if method(w, r, "GET") {
 			s.authorize(w, r)
 		}
-	case issuer + "/login":
+	case issuer + "/deny":
 		if method(w, r, "POST") {
-			s.login(w, r)
+			s.deny(w, r)
 		}
 	case issuer + "/oidc/start":
-		if s.cfg.oidcIssuer == "" {
-			http.NotFound(w, r)
-			return
-		}
 		if method(w, r, "POST") {
 			s.startOIDC(w, r)
 		}
 	case issuer + "/oidc/callback":
-		if s.cfg.oidcIssuer == "" {
-			http.NotFound(w, r)
-			return
-		}
 		if method(w, r, "GET") {
 			s.finishOIDC(w, r)
 		}
@@ -249,14 +232,7 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	token := bearer(r)
 	authorized := false
-	var identity upstreamIdentity
-	if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
-		if !s.databaseReady(w, r) {
-			return
-		}
-		authorized = true
-		identity.principal = "static"
-	} else if opaqueValue.MatchString(token) {
+	if opaqueValue.MatchString(token) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		family, err := s.db.accessGrant(ctx, token, s.cfg.issuer, s.cfg.resource)
 		cancel()
@@ -265,11 +241,10 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		authorized = family.ID != ""
-		identity = upstreamIdentity{principal: url.PathEscape(family.Subject), grantID: family.ID}
 	}
 	if !authorized {
-		challenge := `Bearer resource_metadata="` + s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + metadataPath(s.cfg.resourceURL) + `", scope="` + scope + `"`
-		if token != "" || r.Header.Get("Authorization") != "" {
+		challenge := mcpChallenge(s.cfg.resourceURL)
+		if len(r.Header.Values("Authorization")) != 0 {
 			challenge += `, error="invalid_token"`
 		}
 		w.Header().Set("WWW-Authenticate", challenge)
@@ -298,13 +273,17 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.ContentLength = int64(len(body))
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
-	if len(s.cfg.grantStatusDigest) > 0 {
-		r = r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity))
-	}
 	s.proxy.ServeHTTP(w, r)
 }
 
-func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
+const apiKeyHeader = "Mcp-Api-Key"
+
+func mcpChallenge(resource *url.URL) string {
+	return `Bearer resource_metadata="` + resource.Scheme + "://" + resource.Host + metadataPath(resource) + `", scope="` + scope + `"`
+}
+
+func newProxy(cfg config, logger *log.Logger) *httputil.ReverseProxy {
+	upstream := cfg.upstream
 	return &httputil.ReverseProxy{
 		Transport: &http.Transport{
 			DialContext:       (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -324,16 +303,13 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 				case "Accept", "Accept-Encoding", "Content-Type", "Content-Encoding", "Last-Event-Id", "Origin":
 				default:
 					// Keep the Streamable HTTP protocol headers and their MCP extensions.
-					if !strings.HasPrefix(key, "Mcp-") || strings.HasPrefix(key, "Mcp-Auth-") {
+					if !strings.HasPrefix(key, "Mcp-") || strings.HasPrefix(key, "Mcp-Auth-") || key == apiKeyHeader {
 						p.Out.Header.Del(key)
 					}
 				}
 			}
-			if identity, ok := p.In.Context().Value(identityContextKey{}).(upstreamIdentity); ok {
-				p.Out.Header.Set(principalHeader, identity.principal)
-				if identity.grantID != "" {
-					p.Out.Header.Set(grantHeader, identity.grantID)
-				}
+			if cfg.upstreamAPIKey != "" {
+				p.Out.Header.Set("Authorization", "Bearer "+cfg.upstreamAPIKey)
 			}
 		},
 		ModifyResponse: func(r *http.Response) error {
@@ -347,10 +323,13 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 			}
 			for _, headers := range []http.Header{r.Header, r.Trailer} {
 				for key := range headers {
-					if strings.HasPrefix(key, "Mcp-Auth-") {
+					if strings.HasPrefix(key, "Mcp-Auth-") || key == apiKeyHeader || key == "Authorization" {
 						headers.Del(key)
 					}
 				}
+			}
+			if cfg.upstreamAPIKey != "" && r.StatusCode == http.StatusUnauthorized {
+				r.Header.Set("WWW-Authenticate", mcpChallenge(cfg.resourceURL)+`, error="invalid_token"`)
 			}
 			return nil
 		},
