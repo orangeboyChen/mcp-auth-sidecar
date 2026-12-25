@@ -436,6 +436,13 @@ func (db *store) allow(ctx context.Context, bucket string, perMinute int) (bool,
 	return allowed && err == nil, err
 }
 
+func boundAccessTokens(tx *gorm.DB, binding map[string]any) *gorm.DB {
+	families := tx.Model(&tokenFamily{}).Select("id").Where(binding)
+	// GORM simplifies a one-value IN to equality unless the value is a slice.
+	// The nested slice keeps the PostgreSQL subquery a set.
+	return tx.Where(clause.IN{Column: clause.Column{Name: "family"}, Values: []any{[]any{families}}})
+}
+
 func (db *store) cleanup(ctx context.Context) error {
 	return db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
@@ -447,8 +454,7 @@ func (db *store) cleanup(ctx context.Context) error {
 		if db.namespace != "" {
 			binding := map[string]any{"issuer": db.issuer, "resource": db.resource}
 			bound = tx.Where(binding)
-			families := tx.Model(&tokenFamily{}).Select("id").Where(binding)
-			access = tx.Where(clause.Expr{SQL: "? IN (?)", Vars: []any{clause.Column{Name: "family"}, families}})
+			access = boundAccessTokens(tx, binding)
 			cache = tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"})
 			rates = tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"})
 		}

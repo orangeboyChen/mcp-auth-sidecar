@@ -11,6 +11,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type unrelatedFixture struct {
@@ -120,8 +122,34 @@ var _ = Describe("shared authorization database", func() {
 		Expect(first.orm.Take(&accessToken{TokenHash: digest(pair.Access)}).Error).To(Succeed())
 		Expect(first.orm.Take(&cimdCacheEntry{ID: first.namespace + "same-document"}).Error).To(Succeed())
 		Expect(first.orm.Take(&rateLimit{Bucket: first.namespace + "same-peer"}).Error).To(Succeed())
+		query := boundAccessTokens(replica.orm.Session(&gorm.Session{DryRun: true}),
+			map[string]any{"issuer": a.issuer, "resource": a.resource}).
+			Where(clause.Lte{Column: "expires_at", Value: now}).
+			Delete(&accessToken{})
+		Expect(query.Error).NotTo(HaveOccurred())
+		Expect(query.Statement.SQL.String()).To(Equal(`DELETE FROM "access_tokens" WHERE "family" IN ((SELECT "id" FROM "token_families" WHERE "token_families"."issuer" = $1 AND "token_families"."resource" = $2)) AND "expires_at" <= $3`), "generated SQL: %s", query.Statement.SQL.String())
+		Expect(query.Statement.Vars).To(Equal([]any{a.issuer, a.resource, now}))
+
+		seedExpiredAccess := func(issuer, resource string) accessToken {
+			family := tokenFamily{ID: randomValue(), ClientID: id, Issuer: issuer, Resource: resource,
+				Subject: "local:fixture", ExpiresAt: now.Add(time.Hour)}
+			Expect(first.orm.Create(&family).Error).To(Succeed())
+			token := accessToken{TokenHash: digest(randomValue()), FamilyID: family.ID, ExpiresAt: now.Add(-time.Minute)}
+			Expect(first.orm.Create(&token).Error).To(Succeed())
+			return accessToken{TokenHash: token.TokenHash}
+		}
+		sameScope := seedExpiredAccess(a.issuer, a.resource)
+		otherResource := seedExpiredAccess(a.issuer, b.resource)
+		otherIssuer := seedExpiredAccess("https://other.example.test/auth", a.resource)
+		live := accessToken{TokenHash: digest(randomValue()), FamilyID: active.ID, ExpiresAt: now.Add(time.Minute)}
+		Expect(first.orm.Create(&live).Error).To(Succeed())
+
 		Expect(replica.cleanup(ctx)).To(Succeed())
 		Expect(first.orm.Take(&accessToken{TokenHash: digest(pair.Access)}).Error).To(MatchError(errMissing))
+		Expect(first.orm.Take(&sameScope).Error).To(MatchError(errMissing))
+		Expect(first.orm.Take(&otherResource).Error).To(Succeed())
+		Expect(first.orm.Take(&otherIssuer).Error).To(Succeed())
+		Expect(first.orm.Take(&accessToken{TokenHash: live.TokenHash}).Error).To(Succeed())
 		Expect(first.orm.Take(&cimdCacheEntry{ID: first.namespace + "same-document"}).Error).To(MatchError(errMissing))
 		Expect(first.orm.Take(&rateLimit{Bucket: first.namespace + "same-peer"}).Error).To(MatchError(errMissing))
 		Expect(other.cachedDocument(ctx, "same-document")).To(Equal([]byte("two")))
