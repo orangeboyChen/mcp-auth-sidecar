@@ -30,7 +30,12 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `ENABLE_DCR` | `true` | Advertise and accept RFC 7591 dynamic client registration. Turn this off after registration if all clients already have a client ID. |
 | `MAX_REQUEST_BYTES` | `8388608` | Maximum inbound MCP request body, up to 64 MiB. |
 | `STATIC_BEARER_TOKEN` | Disabled | Independent static credential for trusted clients that can set an Authorization header. Supply a randomly generated, URL-safe value of at least 32 characters. |
-| `UPSTREAM_AUTH_TOKEN` | Disabled | Dedicated proxy-to-application secret. Enables authenticated upstream identity and explicit `Mcp-Api-Key` forwarding. Requires loopback HTTP or HTTPS. |
+| `UPSTREAM_API_KEY` | Disabled | Configured upstream bearer key sent only after gateway authentication. Requires loopback HTTP or HTTPS. |
+| `EVENTS_ENCRYPTION_KEY` | Disabled | Base64-encoded 32-byte key shared by gateway replicas. Enables encrypted storage of callback signing secrets when paired with an allowed callback host. |
+| `EVENTS_CALLBACK_HOST` | Disabled | Exact HTTPS hostname allowed for client webhook destinations. |
+| `EVENTS_TRUSTED_CIDRS` | Disabled | Optional CIDRs for explicitly trusted webhook destination address exceptions. |
+| `UPSTREAM_APPROVAL_ID_FIELDS` | Disabled | Comma-separated, top-level tool argument and result field names that carry confirmation IDs. |
+| `UPSTREAM_APPROVAL_PREVIEW_TOOLS` | Disabled | Comma-separated preview tool name patterns. An optional trailing `*` matches a name prefix. |
 | `UPSTREAM_GRANT_STATUS_TOKEN` | Disabled | Enables trusted upstream identity headers and authenticates the grant status endpoint. Use an independent, randomly generated Bearer credential of at least 32 characters. |
 | `REFRESH_TOKEN_TTL` | `720h` | Grant lifetime in fixed mode or idle window in sliding mode. Use a Go duration of at least one second. |
 | `REFRESH_TOKEN_SLIDING` | `false` | Allow a successful refresh rotation to extend the grant idle window. |
@@ -94,22 +99,36 @@ Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `op
 
 Set `UPSTREAM_GRANT_STATUS_TOKEN` on the sidecar and give that same independent secret to the upstream backend for status checks. Route the status endpoint only on the private network when possible.
 
-When the upstream also serves public routes, configure a different secret as
-`UPSTREAM_AUTH_TOKEN`. The proxy adds it as `Mcp-Auth-Upstream-Token` after
-removing inbound `Mcp-Auth-*` headers. Accept OAuth identity only with this
-secret, then verify the exact configured owner principal. Use a unique
-credential per service and an HTTP loopback or HTTPS upstream. An existing
-upstream that relies on network isolation can continue using
-`UPSTREAM_GRANT_STATUS_TOKEN` alone.
+For a key-authenticated upstream, configure `UPSTREAM_API_KEY` with the
+application's own API key and leave `UPSTREAM_GRANT_STATUS_TOKEN` unset.
+After validating the client, the sidecar sends only the configured key as
+`Authorization: Bearer <key>`. The upstream uses its ordinary API key
+authentication. Client-supplied authorization and identity headers are
+stripped before forwarding.
 
-A client can explicitly send `Mcp-Api-Key: <business key>` to the sidecar when
-`UPSTREAM_AUTH_TOKEN` is set. The proxy delivers the key to the app as
-`Authorization: Bearer <business key>` with no OAuth principal or grant. The app
-must validate the key with its existing authenticator. A request supplying both
-this header and `Authorization` is rejected. An unrecognized OAuth bearer
-token is never forwarded. Discovery challenges on a proxied 401 refer to the
-public resource. Existing `STATIC_BEARER_TOKEN` deployments keep their
-current behavior.
+OAuth webhook subscriptions require `EVENTS_ENCRYPTION_KEY` and
+`EVENTS_CALLBACK_HOST`. The sidecar verifies the client's callback and
+replaces the application-facing webhook destination with its own callback under
+`/_mcp/events/` on the public resource origin. Route that path to the sidecar and
+allow the sidecar's HTTPS callback host under the application's existing
+outbound webhook policy. The application still authenticates through its
+original API key and uses its existing event interface. The sidecar validates
+application signatures, checks the OAuth grant before delivery, and signs the
+callback for the client. The same grant retains its subscription after token
+refresh. Revocation or expiration stops callbacks. Existing direct
+application-key subscriptions are handled by the application as usual.
+
+For applications that use a preview-and-confirm tool flow, set
+`UPSTREAM_APPROVAL_PREVIEW_TOOLS` to the preview tools and
+`UPSTREAM_APPROVAL_ID_FIELDS` to their confirmation ID fields. For example,
+use `preview_*` and `confirmation_id` for a service with those tool and field
+names. Protected previews use JSON responses. The gateway replaces each preview ID with an opaque handle bound to its OAuth
+grant. Confirmations must use that handle. The gateway checks ownership and
+restores the original ID before forwarding. The upstream retains its own permission checks
+and confirmation rules.
+
+The following header contract is available only for older upstreams that
+explicitly enable grant-status authentication without an upstream API key.
 
 On authenticated MCP requests, the sidecar sets `Mcp-Auth-Principal` to a percent-encoded opaque principal and `Mcp-Auth-Grant-Id` to an opaque OAuth grant identifier. The grant ID remains stable through refresh rotation and changes on new authorization. Namespace principals by the configured sidecar issuer if an upstream serves several sidecars. New OIDC principals also include the provider issuer. Static Bearer requests carry the principal `static` and have no grant ID. Treat caller-supplied identity headers as untrusted. The proxy strips the entire `Mcp-Auth-*` request namespace before setting either header.
 

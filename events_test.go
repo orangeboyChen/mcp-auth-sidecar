@@ -38,7 +38,6 @@ var _ = Describe("trusted upstream event grants", func() {
 			Expect(r.Header.Get("Authorization")).To(BeEmpty())
 			Expect(r.Header.Get("Cookie")).To(BeEmpty())
 			Expect(r.Header.Get("Mcp-Auth-Extra")).To(BeEmpty())
-			Expect(r.Header.Get(upstreamHeader)).To(Equal(fixtureBridge))
 			observed <- upstreamIdentity{principal: r.Header.Get(principalHeader), grantID: r.Header.Get(grantHeader)}
 			if r.Method == http.MethodGet {
 				w.WriteHeader(http.StatusNoContent)
@@ -60,7 +59,6 @@ var _ = Describe("trusted upstream event grants", func() {
 
 		cfg := fixtureConfig(upstream.URL + "/event-rpc")
 		cfg.grantStatusDigest = digestBytes(fixtureGrantStatus)
-		cfg.upstreamAuth = fixtureBridge
 		cfg.staticDigest = digestBytes(fixtureStatic)
 		entry, client := site(newServer(cfg, db))
 		replicaDB, err := openStore(ctx, os.Getenv("TEST_DATABASE_URL"))
@@ -80,7 +78,7 @@ var _ = Describe("trusted upstream event grants", func() {
 		for i, op := range operations {
 			r := request(client, "POST", entry.URL+"/mcp", "application/json", requests[op.method], "Authorization", "Bearer "+pair.Access,
 				"Cookie", "synthetic=private", "Mcp-Protocol-Version", "2026-07-28", principalHeader, "untrusted",
-				grantHeader, randomValue(), "Mcp-Auth-Extra", "untrusted", upstreamHeader, "spoofed")
+				grantHeader, randomValue(), "Mcp-Auth-Extra", "untrusted")
 			Expect(r.StatusCode).To(Equal(200))
 			Expect(r.Header.Get("Mcp-Session-Id")).To(Equal("fixture-event-session"))
 			Expect(r.Header.Get(principalHeader)).To(BeEmpty())

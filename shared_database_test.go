@@ -19,8 +19,6 @@ type unrelatedFixture struct {
 	ID string
 }
 
-const fixtureBridge = "synthetic-upstream-auth-token-000000001"
-
 var _ = Describe("shared authorization database", func() {
 	It("isolates resources and shares an issuer and resource across replicas", func(ctx SpecContext) {
 		legacy := integrationDB(ctx)
@@ -158,60 +156,53 @@ var _ = Describe("shared authorization database", func() {
 		Expect(bodyOf(status(client, one.URL))).To(MatchJSON(`{"active":false}`))
 	})
 
-	It("forwards only an explicitly supplied business key and attaches the private upstream credential", func(ctx SpecContext) {
+	It("exchanges a validated OAuth access token for the configured upstream key", func(ctx SpecContext) {
 		const businessKey = "synthetic-business-key"
 		db := integrationDB(ctx)
 		calls := make(chan http.Header, 4)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls <- r.Header.Clone()
-			w.Header().Set(upstreamHeader, fixtureBridge)
-			if r.Header.Get("Authorization") != "Bearer "+businessKey {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
+			w.Header().Set("Authorization", "Bearer "+businessKey)
 			w.Header().Set("Mcp-Session-Id", "fixture-session")
 			w.WriteHeader(http.StatusAccepted)
 		}))
 		DeferCleanup(upstream.Close)
 		env := envFixture()
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
-		env["UPSTREAM_AUTH_TOKEN"] = fixtureBridge
+		env["UPSTREAM_API_KEY"] = businessKey
 		cfg, err := loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())
 		ts, client := site(newServer(cfg, db))
-		valid := request(client, "GET", ts.URL+"/mcp", "", "", apiKeyHeader, businessKey, upstreamHeader, "spoof", principalHeader, "spoof", grantHeader, randomValue())
+		id, _ := registerFixture(client, ts.URL, "none")
+		verifier := randomValue()
+		code := approve(client, ts.URL, startLogin(client, ts.URL, authorizeFields(id, verifier))).Query().Get("code")
+		pair := pairFrom(post(client, ts.URL, "/auth/token", exchangeFields(id, verifier, code)))
+		valid := request(client, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+pair.Access,
+			apiKeyHeader, "spoof", principalHeader, "spoof", grantHeader, randomValue())
 		Expect(valid.StatusCode).To(Equal(http.StatusAccepted))
-		Expect(valid.Header.Get(upstreamHeader)).To(BeEmpty())
+		Expect(valid.Header.Get("Authorization")).To(BeEmpty())
 		Expect(valid.Header.Get("Mcp-Session-Id")).To(Equal("fixture-session"))
 		Expect(valid.Body.Close()).To(Succeed())
 		var headers http.Header
 		Eventually(calls).Should(Receive(&headers))
-		Expect(headers.Get(upstreamHeader)).To(Equal(fixtureBridge))
 		Expect(headers.Get("Authorization")).To(Equal("Bearer " + businessKey))
 		Expect(headers.Get(apiKeyHeader)).To(BeEmpty())
 		Expect(headers.Get(principalHeader)).To(BeEmpty())
 		Expect(headers.Get(grantHeader)).To(BeEmpty())
 
-		invalid := request(client, "GET", ts.URL+"/mcp", "", "", apiKeyHeader, "wrong")
-		Expect(invalid.StatusCode).To(Equal(http.StatusUnauthorized))
-		Expect(invalid.Header.Get("WWW-Authenticate")).To(ContainSubstring("resource_metadata="))
-		Expect(invalid.Body.Close()).To(Succeed())
-		Eventually(calls).Should(Receive())
 		for _, rejected := range []*http.Response{
 			request(client, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+businessKey),
-			request(client, "GET", ts.URL+"/mcp", "", "", upstreamHeader, fixtureBridge, principalHeader, "local:admin", grantHeader, randomValue()),
-			request(client, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+randomValue(), apiKeyHeader, businessKey),
+			request(client, "GET", ts.URL+"/mcp", "", "", apiKeyHeader, businessKey),
 		} {
-			Expect(rejected.StatusCode).To(BeElementOf(http.StatusUnauthorized, http.StatusBadRequest))
+			Expect(rejected.StatusCode).To(Equal(http.StatusUnauthorized))
+			Expect(rejected.Header.Get("WWW-Authenticate")).To(ContainSubstring("resource_metadata="))
 			Expect(rejected.Body.Close()).To(Succeed())
 		}
 		Consistently(calls).ShouldNot(Receive())
-
-		env["UPSTREAM_AUTH_TOKEN"] = strings.Repeat("x", 31)
+		env["UPSTREAM_API_KEY"] = strings.Repeat("x", 513)
 		_, err = loadConfig(lookup(env))
 		Expect(err).To(HaveOccurred())
-		env["UPSTREAM_AUTH_TOKEN"] = fixtureBridge
+		env["UPSTREAM_API_KEY"] = businessKey
 		env["UPSTREAM_URL"] = "http://service.example/mcp"
 		_, err = loadConfig(lookup(env))
 		Expect(err).To(HaveOccurred())

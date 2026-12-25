@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/mail"
@@ -23,7 +24,12 @@ type config struct {
 	password                                     []byte
 	staticDigest                                 []byte
 	grantStatusDigest                            []byte
-	upstreamAuth                                 string
+	upstreamAPIKey                               string
+	eventKey                                     []byte
+	eventHost                                    string
+	eventTrusted                                 []netip.Prefix
+	approvalFields                               []string
+	approvalPreviewTools                         []string
 	sharedDatabase                               bool
 	refresh                                      refreshPolicy
 	maxBody                                      int64
@@ -87,15 +93,43 @@ func loadConfig(get func(string) string) (config, error) {
 		}
 		cfg.grantStatusDigest = digestBytes(token)
 	}
-	if token := get("UPSTREAM_AUTH_TOKEN"); token != "" {
-		if len(token) < 32 || len(token) > 512 || !bearerToken.MatchString(token) ||
-			equalSecret(token, get("STATIC_BEARER_TOKEN")) || equalSecret(token, get("UPSTREAM_GRANT_STATUS_TOKEN")) {
-			return cfg, errors.New("UPSTREAM_AUTH_TOKEN must be an independent Bearer credential of 32 through 512 characters")
+	if token := get("UPSTREAM_API_KEY"); token != "" {
+		if len(token) > 512 || !bearerToken.MatchString(token) || equalSecret(token, get("STATIC_BEARER_TOKEN")) {
+			return cfg, errors.New("UPSTREAM_API_KEY must be a separate Bearer credential of up to 512 characters")
 		}
 		if cfg.upstream.Scheme != "https" && !net.ParseIP(cfg.upstream.Hostname()).IsLoopback() {
-			return cfg, errors.New("UPSTREAM_AUTH_TOKEN requires an HTTPS or loopback HTTP upstream")
+			return cfg, errors.New("UPSTREAM_API_KEY requires an HTTPS or loopback HTTP upstream")
 		}
-		cfg.upstreamAuth = token
+		if len(cfg.grantStatusDigest) > 0 {
+			return cfg, errors.New("UPSTREAM_API_KEY cannot be combined with upstream grant headers")
+		}
+		cfg.upstreamAPIKey = token
+	}
+	if key, host := get("EVENTS_ENCRYPTION_KEY"), get("EVENTS_CALLBACK_HOST"); key != "" || host != "" {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(key)
+		if err != nil || len(decoded) != 32 || !validDNSName(host) || cfg.upstreamAPIKey == "" {
+			return cfg, errors.New("event forwarding requires EVENTS_ENCRYPTION_KEY, an exact EVENTS_CALLBACK_HOST and UPSTREAM_API_KEY")
+		}
+		cfg.eventKey, cfg.eventHost = decoded, host
+	}
+	if raw := get("UPSTREAM_APPROVAL_ID_FIELDS"); raw != "" {
+		for field := range strings.SplitSeq(raw, ",") {
+			if cfg.upstreamAPIKey == "" || len(field) > 64 || !fieldName.MatchString(field) {
+				return cfg, errors.New("UPSTREAM_APPROVAL_ID_FIELDS requires an upstream key and comma-separated JSON field names")
+			}
+			cfg.approvalFields = append(cfg.approvalFields, field)
+		}
+	}
+	if raw := get("UPSTREAM_APPROVAL_PREVIEW_TOOLS"); raw != "" {
+		for pattern := range strings.SplitSeq(raw, ",") {
+			if !toolName.MatchString(strings.TrimSuffix(pattern, "*")) || len(pattern) > 128 {
+				return cfg, errors.New("UPSTREAM_APPROVAL_PREVIEW_TOOLS must be comma-separated tool names or tool name prefixes ending in *")
+			}
+			cfg.approvalPreviewTools = append(cfg.approvalPreviewTools, pattern)
+		}
+	}
+	if (len(cfg.approvalFields) > 0) != (len(cfg.approvalPreviewTools) > 0) {
+		return cfg, errors.New("configure approval ID fields and preview tools together")
 	}
 	cfg.sharedDatabase, err = strconv.ParseBool(value("DATABASE_SHARED", "false"))
 	if err != nil {
@@ -121,14 +155,11 @@ func loadConfig(get func(string) string) (config, error) {
 	if err != nil {
 		return cfg, errors.New("ENABLE_DCR must be a boolean")
 	}
-	if raw := get("CIMD_TRUSTED_CIDRS"); raw != "" {
-		for s := range strings.SplitSeq(raw, ",") {
-			prefix, err := netip.ParsePrefix(strings.TrimSpace(s))
-			if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
-				return cfg, errors.New("CIMD_TRUSTED_CIDRS must contain IPv4 or IPv6 CIDRs")
-			}
-			cfg.trusted = append(cfg.trusted, prefix.Masked())
-		}
+	if cfg.trusted, err = trustedCIDRs("CIMD_TRUSTED_CIDRS", get("CIMD_TRUSTED_CIDRS")); err != nil {
+		return cfg, err
+	}
+	if cfg.eventTrusted, err = trustedCIDRs("EVENTS_TRUSTED_CIDRS", get("EVENTS_TRUSTED_CIDRS")); err != nil {
+		return cfg, err
 	}
 	if raw := get("OIDC_ALLOWED_SUBJECTS"); raw != "" {
 		for s := range strings.SplitSeq(raw, ",") {
@@ -165,15 +196,33 @@ func loadConfig(get func(string) string) (config, error) {
 	for _, endpoint := range []string{"/authorize", "/token", "/register", "/revoke", "/login", "/oidc/start", "/oidc/callback"} {
 		routes = append(routes, cfg.issuerURL.Path+endpoint)
 	}
+	if len(cfg.eventKey) > 0 && strings.HasPrefix(resourcePath(cfg.resourceURL), webhookPath) {
+		return cfg, errors.New("RESOURCE_URL overlaps the event callback route")
+	}
 	seen := map[string]bool{resourcePath(cfg.resourceURL): true}
 	for _, route := range routes {
-		if seen[route] {
+		if seen[route] || (len(cfg.eventKey) > 0 && strings.HasPrefix(route, webhookPath)) {
 			return cfg, errors.New("configured URLs produce overlapping sidecar endpoints")
 		}
 		seen[route] = true
 	}
 
 	return cfg, nil
+}
+
+func trustedCIDRs(name, raw string) ([]netip.Prefix, error) {
+	var ranges []netip.Prefix
+	if raw == "" {
+		return ranges, nil
+	}
+	for value := range strings.SplitSeq(raw, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
+			return nil, errors.New(name + " must contain IPv4 or IPv6 CIDRs")
+		}
+		ranges = append(ranges, prefix.Masked())
+	}
+	return ranges, nil
 }
 
 func serviceURL(raw string, httpsOnly bool) (*url.URL, error) {

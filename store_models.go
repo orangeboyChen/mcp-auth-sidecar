@@ -97,8 +97,39 @@ type rateLimit struct {
 	Attempts    int32     `gorm:"not null"`
 }
 
+// The sidecar owns subscriptions that need OAuth revocation checks.
+type proxySubscription struct {
+	ID         string      `gorm:"primaryKey"`
+	FamilyID   string      `gorm:"not null;index"`
+	Family     tokenFamily `gorm:"foreignKey:FamilyID;constraint:proxy_subscriptions_family_fkey,OnDelete:CASCADE"`
+	Issuer     string      `gorm:"not null"`
+	Resource   string      `gorm:"not null"`
+	Callback   string      `gorm:"not null"`
+	Secret     []byte      `gorm:"not null"`
+	Generation string      `gorm:"not null"`
+	ExpiresAt  time.Time   `gorm:"not null;index"`
+	Ready      bool        `gorm:"not null"`
+}
+
+type proxyReceipt struct {
+	SubscriptionID string            `gorm:"primaryKey"`
+	ID             string            `gorm:"primaryKey"`
+	Subscription   proxySubscription `gorm:"foreignKey:SubscriptionID;constraint:proxy_receipts_subscription_fkey,OnDelete:CASCADE"`
+}
+
+type proxyApproval struct {
+	FamilyID   string      `gorm:"primaryKey"`
+	Family     tokenFamily `gorm:"foreignKey:FamilyID;constraint:proxy_approvals_family_fkey,OnDelete:CASCADE"`
+	Digest     string      `gorm:"primaryKey"`
+	UpstreamID []byte      `gorm:"not null"`
+	Issuer     string      `gorm:"not null"`
+	Resource   string      `gorm:"not null"`
+	ExpiresAt  time.Time   `gorm:"not null;index"`
+}
+
 // Keep referenced tables before their dependents.
 var initialModels = []any{
 	&oauthClient{}, &cimdCacheEntry{}, &browserSessionRow{}, &authorizationCode{},
 	&tokenFamily{}, &accessToken{}, &refreshToken{}, &rateLimit{},
+	&proxySubscription{}, &proxyReceipt{}, &proxyApproval{},
 }

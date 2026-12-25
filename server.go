@@ -19,18 +19,20 @@ import (
 )
 
 type server struct {
-	cfg      config
-	db       *store
-	metadata *metadataClient
-	proxy    *httputil.ReverseProxy
-	oidcHTTP *http.Client
-	logger   *log.Logger
+	cfg       config
+	db        *store
+	metadata  *metadataClient
+	proxy     *httputil.ReverseProxy
+	oidcHTTP  *http.Client
+	eventHTTP *http.Client
+	logger    *log.Logger
 }
 
 func newServer(cfg config, db *store) *server {
 	logger := log.Default()
 	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg.upstream, logger),
-		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient()}
+		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient(),
+		eventHTTP: newMetadataClient(cfg.eventTrusted, net.DefaultResolver).http}
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +40,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cache-Control", "no-store")
+	if len(s.cfg.eventKey) > 0 && strings.HasPrefix(r.URL.EscapedPath(), webhookPath) {
+		if method(w, r, "POST") {
+			s.receiveEvent(w, r)
+		}
+		return
+	}
 	if r.URL.EscapedPath() == resourcePath(s.cfg.resourceURL) {
 		if method(w, r, "POST, GET, DELETE") {
 			s.serveMCP(w, r)
@@ -248,18 +256,9 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := bearer(r)
-	keys := r.Header.Values(apiKeyHeader)
-	if len(keys) > 0 && len(r.Header.Values("Authorization")) > 0 {
-		http.Error(w, "Supply one MCP credential", http.StatusBadRequest)
-		return
-	}
 	authorized := false
 	var identity upstreamIdentity
-	if s.cfg.upstreamAuth != "" && len(keys) == 1 && len(keys[0]) <= 512 && bearerToken.MatchString(keys[0]) {
-		// The upstream authorizes this credential before running any MCP method.
-		authorized = true
-		identity.apiKey = keys[0]
-	} else if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
+	if token != "" && len(s.cfg.staticDigest) > 0 && subtle.ConstantTimeCompare(digestBytes(token), s.cfg.staticDigest) == 1 {
 		if !s.databaseReady(w, r) {
 			return
 		}
@@ -277,7 +276,7 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		identity = upstreamIdentity{principal: url.PathEscape(family.Subject), grantID: family.ID}
 	}
 	challenge := `Bearer resource_metadata="` + s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + metadataPath(s.cfg.resourceURL) + `", scope="` + scope + `"`
-	if token != "" || len(r.Header.Values("Authorization")) != 0 || len(keys) != 0 {
+	if token != "" || len(r.Header.Values("Authorization")) != 0 {
 		challenge += `, error="invalid_token"`
 	}
 	if !authorized {
@@ -291,8 +290,9 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "MCP request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	var body []byte
 	if r.Body != nil && r.Body != http.NoBody {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.maxBody))
+		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.maxBody))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -306,9 +306,14 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 	}
+	if s.cfg.upstreamAPIKey != "" && r.Method == http.MethodPost && s.mediateMCP(w, r, body, identity.grantID) {
+		return
+	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
-	if len(s.cfg.grantStatusDigest) > 0 || s.cfg.upstreamAuth != "" {
-		identity.authToken = s.cfg.upstreamAuth
+	if len(s.cfg.grantStatusDigest) > 0 || s.cfg.upstreamAPIKey != "" {
+		if s.cfg.upstreamAPIKey != "" {
+			identity.apiKey = s.cfg.upstreamAPIKey
+		}
 		identity.challenge = challenge
 		r = r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity))
 	}
@@ -341,17 +346,15 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 				}
 			}
 			if identity, ok := p.In.Context().Value(identityContextKey{}).(upstreamIdentity); ok {
-				if identity.authToken != "" {
-					p.Out.Header.Set(upstreamHeader, identity.authToken)
-				}
 				if identity.apiKey != "" {
 					p.Out.Header.Set("Authorization", "Bearer "+identity.apiKey)
-				}
-				if identity.principal != "" {
-					p.Out.Header.Set(principalHeader, identity.principal)
-				}
-				if identity.grantID != "" {
-					p.Out.Header.Set(grantHeader, identity.grantID)
+				} else {
+					if identity.principal != "" {
+						p.Out.Header.Set(principalHeader, identity.principal)
+					}
+					if identity.grantID != "" {
+						p.Out.Header.Set(grantHeader, identity.grantID)
+					}
 				}
 			}
 		},
@@ -372,7 +375,7 @@ func newProxy(upstream *url.URL, logger *log.Logger) *httputil.ReverseProxy {
 				}
 			}
 			if r.Request != nil && r.StatusCode == http.StatusUnauthorized {
-				if identity, ok := r.Request.Context().Value(identityContextKey{}).(upstreamIdentity); ok && identity.authToken != "" {
+				if identity, ok := r.Request.Context().Value(identityContextKey{}).(upstreamIdentity); ok && identity.apiKey != "" {
 					r.Header.Set("WWW-Authenticate", identity.challenge)
 				}
 			}

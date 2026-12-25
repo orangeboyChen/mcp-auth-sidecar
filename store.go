@@ -458,7 +458,7 @@ func (db *store) cleanup(ctx context.Context) error {
 			cache = tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"})
 			rates = tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"})
 		}
-		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}} {
+		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}, &proxySubscription{}, &proxyApproval{}} {
 			if err := bound.Session(&gorm.Session{}).Where(expired).Delete(model).Error; err != nil {
 				return err
 			}
