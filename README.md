@@ -22,7 +22,6 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `DATABASE_URL` | Required | PostgreSQL URL, including explicit `sslmode`. Use `verify-full` with a trusted database CA in production. `disable` is available for isolated development. |
 | `ISSUER_URL` | Required | Canonical public HTTPS issuer, for example `https://mcp.example.com` or `https://mcp.example.com/auth`. Omit the trailing slash. |
 | `RESOURCE_URL` | Required | Canonical public HTTPS MCP endpoint, for example `https://mcp.example.com/mcp`. Match the client connection URL, including any trailing slash in the resource path. |
-| `DATABASE_SHARED` | `false` | Enable on every sidecar using the dedicated shared authentication database. State is bound to the exact issuer and resource pair. |
 | `UPSTREAM_URL` | `http://127.0.0.1:3000/mcp` | Private MCP endpoint. For a standalone service, use an administrator-controlled private HTTP or HTTPS address. |
 | `LISTEN_ADDR` | `:8080` | Private HTTP bind address. |
 | `ADMIN_USERNAME` | `admin` | Local administrator username. |
@@ -31,11 +30,6 @@ Use environment variables for the binary and container. Supply a dedicated Postg
 | `MAX_REQUEST_BYTES` | `8388608` | Maximum inbound MCP request body, up to 64 MiB. |
 | `STATIC_BEARER_TOKEN` | Disabled | Independent static credential for trusted clients that can set an Authorization header. Supply a randomly generated, URL-safe value of at least 32 characters. |
 | `UPSTREAM_API_KEY` | Disabled | Configured upstream bearer key sent only after gateway authentication. Requires loopback HTTP or HTTPS. |
-| `EVENTS_ENCRYPTION_KEY` | Disabled | Base64-encoded 32-byte key shared by gateway replicas. Enables encrypted storage of callback signing secrets when paired with an allowed callback host. |
-| `EVENTS_CALLBACK_HOST` | Disabled | Exact HTTPS hostname allowed for client webhook destinations. |
-| `EVENTS_TRUSTED_CIDRS` | Disabled | Optional CIDRs for explicitly trusted webhook destination address exceptions. |
-| `UPSTREAM_APPROVAL_ID_FIELDS` | Disabled | Comma-separated, top-level tool argument and result field names that carry confirmation IDs. |
-| `UPSTREAM_APPROVAL_PREVIEW_TOOLS` | Disabled | Comma-separated preview tool name patterns. An optional trailing `*` matches a name prefix. |
 | `UPSTREAM_GRANT_STATUS_TOKEN` | Disabled | Enables trusted upstream identity headers and authenticates the grant status endpoint. Use an independent, randomly generated Bearer credential of at least 32 characters. |
 | `REFRESH_TOKEN_TTL` | `720h` | Grant lifetime in fixed mode or idle window in sliding mode. Use a Go duration of at least one second. |
 | `REFRESH_TOKEN_SLIDING` | `false` | Allow a successful refresh rotation to extend the grant idle window. |
@@ -55,16 +49,7 @@ printf '%s\n' "$SIDECAR_PASSWORD" | go run . hash-password
 unset SIDECAR_PASSWORD
 ```
 
-The same subcommand is available with `docker run --rm -i IMAGE hash-password`. Store the hash, the PostgreSQL URL, and optional secrets in a secret manager or Kubernetes Secret. In a Compose `.env` file, keep the bcrypt hash single-quoted to preserve its dollar signs.
-
-### Docker Compose
-
-1. Copy [the environment template](.env.example) to `.env`. Set a DNS name, database credentials, your external OAuth provider configuration (or explicit legacy login hash), and your upstream image. Use the URL-encoded database password in `DATABASE_URL`.
-2. Set the upstream's actual flags in [the Compose example](examples/compose.yaml). It shares the sidecar's network namespace and must bind to `127.0.0.1:3000`.
-3. Run `docker compose --env-file .env -f examples/compose.yaml up --build`.
-4. Terminate public TLS at a reverse proxy and forward the configured host to `127.0.0.1:8080`. Keep public plaintext HTTP restricted to an HTTPS redirect. Disable SSE response buffering, preserve the request path, and allow long-lived connections.
-
-The Compose example publishes only the private sidecar port on host loopback. The PostgreSQL service owns the example's persistent volume.
+The same subcommand is available with `docker run --rm -i IMAGE hash-password`. Store the hash, the PostgreSQL URL, and optional secrets in a secret manager or Kubernetes Secret.
 
 ### Kubernetes
 
@@ -95,43 +80,24 @@ Register a confidential OIDC client with callback `<ISSUER_URL>/oidc/callback`, 
 
 Set `STATIC_BEARER_TOKEN` to a fresh secret, for example a value produced by `openssl rand -hex 32`. Configure the trusted client to send `Authorization: Bearer <configured-secret>` to `RESOURCE_URL`. This credential is independent of OAuth and grants access to the same resource. Rotate it by updating the secret and restarting or replacing the sidecar replicas. To disable static authentication, remove the variable and roll out the change.
 
-## Upstream identity and event subscriptions
-
-Set `UPSTREAM_GRANT_STATUS_TOKEN` on the sidecar and give that same independent secret to the upstream backend for status checks. Route the status endpoint only on the private network when possible.
+## Upstream authentication
 
 For a key-authenticated upstream, configure `UPSTREAM_API_KEY` with the
-application's own API key and leave `UPSTREAM_GRANT_STATUS_TOKEN` unset.
-After validating the client, the sidecar sends only the configured key as
-`Authorization: Bearer <key>`. The upstream uses its ordinary API key
-authentication. Client-supplied authorization and identity headers are
-stripped before forwarding.
+application's own API key. After validating an OAuth or static Bearer
+credential, the sidecar sends `Authorization: Bearer <key>` to the upstream.
+The application's API key determines upstream permissions. The sidecar strips
+client credentials and identity headers and forwards MCP requests and
+responses without interpreting their payloads. The application owns its
+confirmation and event subscription lifecycle. Revoking OAuth blocks future
+requests through the sidecar. Existing upstream subscriptions continue under
+the application's rules.
 
-Gateway webhook subscriptions for OAuth and static Bearer clients require `EVENTS_ENCRYPTION_KEY` and
-`EVENTS_CALLBACK_HOST`. The sidecar verifies the client's callback and
-replaces the application-facing webhook destination with its own callback under
-`/_mcp/events/` on the public resource origin. Route that path to the sidecar and
-allow the sidecar's HTTPS callback host under the application's existing
-outbound webhook policy. The application still authenticates through its
-original API key and uses its existing event interface. The sidecar validates
-application signatures, checks the owning credential before delivery, and
-signs the callback for the client. An OAuth grant keeps its subscription after
-refresh. Revocation or expiration stops OAuth callbacks. Static subscriptions
-and pending approvals belong to the configured static secret. Rotate or remove
-it on all replicas to invalidate those subscriptions and handles. Existing direct
-application-key subscriptions are handled by the application as usual.
+### Optional grant status for existing integrations
 
-For applications that use a preview-and-confirm tool flow, set
-`UPSTREAM_APPROVAL_PREVIEW_TOOLS` to the preview tools and
-`UPSTREAM_APPROVAL_ID_FIELDS` to their confirmation ID fields. For example,
-use `preview_*` and `confirmation_id` for a service with those tool and field
-names. Protected previews use JSON responses. The gateway replaces each
-preview ID with an opaque handle bound to its OAuth grant or static Bearer
-credential. Confirmations must use that handle. The gateway checks ownership
-and restores the original ID before forwarding. The upstream retains its own
-permission checks and confirmation rules.
-
-The following header contract is available only for older upstreams that
-explicitly enable grant-status authentication without an upstream API key.
+This contract requires `UPSTREAM_GRANT_STATUS_TOKEN` and is mutually exclusive
+with `UPSTREAM_API_KEY`. Give the same independent status credential to the
+upstream for status checks. Keep the status endpoint on the private network
+when possible.
 
 On authenticated MCP requests, the sidecar sets `Mcp-Auth-Principal` to a percent-encoded opaque principal and `Mcp-Auth-Grant-Id` to an opaque OAuth grant identifier. The grant ID remains stable through refresh rotation and changes on new authorization. Namespace principals by the configured sidecar issuer if an upstream serves several sidecars. New OIDC principals also include the provider issuer. Static Bearer requests carry the principal `static` and have no grant ID. Treat caller-supplied identity headers as untrusted. The proxy strips the entire `Mcp-Auth-*` request namespace before setting either header.
 
@@ -172,13 +138,9 @@ An active grant returns `active: true`, the same `principal`, and `expires_at` i
 
 ## Develop
 
-Use Go 1.27.5 or later and a dedicated test database. The integration suite clears and recreates sidecar tables in `TEST_DATABASE_URL`.
+Use Go 1.27.5 or later and set `TEST_DATABASE_URL` to a disposable PostgreSQL database. The integration suite clears and recreates sidecar tables in that database.
 
 ```bash
-docker run --rm -d --name mcp-auth-sidecar-test-db \
-  -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=synthetic-test-password \
-  -e POSTGRES_DB=sidecar_test postgres:17-alpine
-export TEST_DATABASE_URL='postgres://postgres:synthetic-test-password@127.0.0.1:55432/sidecar_test?sslmode=disable'
 gofmt -l .
 go mod tidy -diff
 go mod verify
@@ -189,7 +151,6 @@ go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 go build ./...
 docker build -t mcp-auth-sidecar:smoke .
 ./scripts/smoke-image.sh mcp-auth-sidecar:smoke
-docker stop mcp-auth-sidecar-test-db
 ```
 
 CI runs source and PostgreSQL checks and runs Docker smoke tests on native Linux amd64 and arm64 GitHub runners. The manual Release workflow accepts a version or a patch, minor, or major bump. Use a SemVer core version with an optional prerelease suffix so the version maps directly to a GHCR tag. Release runs the full tests, pushes the platform images by digest, smoke tests each digest, verifies the multi-platform index, then publishes the version tag and GitHub Release.
@@ -205,10 +166,10 @@ CI runs source and PostgreSQL checks and runs Docker smoke tests on native Linux
 When configuring OIDC, at least one exact subject or verified email is required. Email matching is opt-in, case-sensitive, and requires an affirmative signed `email_verified` claim. Grant identity remains the verified issuer and subject. If no password hash is configured, local login is disabled both in the UI and at the endpoint.
 
 
-## Dedicated shared database
+## Shared authentication database
 
-Set `DATABASE_SHARED=true` and point each sidecar at the same new PostgreSQL
-database. Keep the exact same `ISSUER_URL` and `RESOURCE_URL` values on all
+To share storage across services, point each sidecar at the same dedicated
+PostgreSQL database. Keep the exact same `ISSUER_URL` and `RESOURCE_URL` values on all
 replicas of a service. Assign a different pair to every distinct protected
 resource. All replicas share one set of tables and serialize schema creation.
 Browser sessions, authorization codes and grants retain the issuer and resource
@@ -216,9 +177,10 @@ binding. Access and refresh tokens inherit that binding from their family.
 Registered clients, CIMD cache entries and rate-limit buckets use keys scoped to
 the pair. Expiry cleanup runs within the same scope.
 
-The database marker rejects sharing-mode mismatches in binaries that support
-this option. Only deploy shared-capable binaries against the shared database.
-PostgreSQL credentials are trusted for the entire authentication database.
+All binaries using the shared database must support this isolation. PostgreSQL
+credentials are trusted for the entire authentication database. On an existing
+database, clients with older, unscoped dynamic registrations must register
+and authorize again.
 Provision a dedicated role with access to this database and keep its credentials
 away from the business containers. For cutover, rollback and retirement, see
 [the deployment guide](docs/shared-database-cutover.md).

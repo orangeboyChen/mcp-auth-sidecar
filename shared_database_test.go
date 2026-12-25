@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,7 +23,7 @@ type unrelatedFixture struct {
 var _ = Describe("shared authorization database", func() {
 	It("isolates resources and shares an issuer and resource across replicas", func(ctx SpecContext) {
 		legacy := integrationDB(ctx)
-		models := append([]any{&schemaLock{}, &storageMode{}}, initialModels...)
+		models := append([]any{&schemaLock{}}, initialModels...)
 		migrator := legacy.orm.Migrator()
 		Expect(migrator.DropTable(models...)).To(Succeed())
 		DeferCleanup(func() { Expect(migrator.DropTable(models...)).To(Succeed()) })
@@ -36,7 +37,6 @@ var _ = Describe("shared authorization database", func() {
 		DeferCleanup(upstream.Close)
 		env := envFixture()
 		env["DATABASE_URL"] = os.Getenv("TEST_DATABASE_URL")
-		env["DATABASE_SHARED"] = "true"
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
 		env["UPSTREAM_GRANT_STATUS_TOKEN"] = fixtureGrantStatus
 		a, err := loadConfig(lookup(env))
@@ -56,8 +56,6 @@ var _ = Describe("shared authorization database", func() {
 			Expect(errs[i]).NotTo(HaveOccurred())
 			DeferCleanup(db.close)
 		}
-		_, err = openStore(ctx, env["DATABASE_URL"])
-		Expect(err).To(MatchError("database mode does not match DATABASE_SHARED"))
 
 		first, replica, other := stores[0], stores[1], stores[2]
 		one, client := site(newServer(a, first))
@@ -156,20 +154,50 @@ var _ = Describe("shared authorization database", func() {
 		Expect(bodyOf(status(client, one.URL))).To(MatchJSON(`{"active":false}`))
 	})
 
-	It("exchanges a validated OAuth access token for the configured upstream key", func(ctx SpecContext) {
+	It("forwards OAuth and static Bearer MCP requests using the configured upstream key", func(ctx SpecContext) {
 		const businessKey = "synthetic-business-key"
 		db := integrationDB(ctx)
-		calls := make(chan http.Header, 4)
+		const eventRequest = `{"jsonrpc":"2.0", "id":1, "method":"events/subscribe", "params":{"callbackUrl":"https://callback.example.test/events"}}`
+		const toolRequest = `{"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"confirm_operation","arguments":{"confirmation_id":"fixture-input"}}}`
+		const eventReply = `{"jsonrpc":"2.0","id":1,"result":{"subscriptionId":"fixture-subscription"}}`
+		const toolReply = `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"confirmation_id":"fixture-confirmation"}}}`
+		type upstreamRequest struct {
+			headers http.Header
+			body    string
+		}
+		calls := make(chan upstreamRequest, 8)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls <- r.Header.Clone()
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "failed to read request", http.StatusBadRequest)
+				return
+			}
+			calls <- upstreamRequest{headers: r.Header.Clone(), body: string(body)}
+			if r.Header.Get("Authorization") != "Bearer "+businessKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			w.Header().Set("Authorization", "Bearer "+businessKey)
 			w.Header().Set("Mcp-Session-Id", "fixture-session")
-			w.WriteHeader(http.StatusAccepted)
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch string(body) {
+			case eventRequest:
+				_, _ = io.WriteString(w, eventReply)
+			case toolRequest:
+				_, _ = io.WriteString(w, toolReply)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
 		}))
 		DeferCleanup(upstream.Close)
 		env := envFixture()
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
 		env["UPSTREAM_API_KEY"] = businessKey
+		env["STATIC_BEARER_TOKEN"] = fixtureStatic
 		cfg, err := loadConfig(lookup(env))
 		Expect(err).NotTo(HaveOccurred())
 		ts, client := site(newServer(cfg, db))
@@ -183,14 +211,31 @@ var _ = Describe("shared authorization database", func() {
 		Expect(valid.Header.Get("Authorization")).To(BeEmpty())
 		Expect(valid.Header.Get("Mcp-Session-Id")).To(Equal("fixture-session"))
 		Expect(valid.Body.Close()).To(Succeed())
-		var headers http.Header
-		Eventually(calls).Should(Receive(&headers))
-		Expect(headers.Get("Authorization")).To(Equal("Bearer " + businessKey))
-		Expect(headers.Get(apiKeyHeader)).To(BeEmpty())
-		Expect(headers.Get(principalHeader)).To(BeEmpty())
-		Expect(headers.Get(grantHeader)).To(BeEmpty())
+		checkForwarded := func(body string) {
+			var upstream upstreamRequest
+			Eventually(calls).Should(Receive(&upstream))
+			Expect(upstream.headers.Get("Authorization")).To(Equal("Bearer " + businessKey))
+			Expect(upstream.headers.Get(apiKeyHeader)).To(BeEmpty())
+			Expect(upstream.headers.Get(principalHeader)).To(BeEmpty())
+			Expect(upstream.headers.Get(grantHeader)).To(BeEmpty())
+			Expect(upstream.body).To(Equal(body))
+		}
+		checkForwarded("")
+
+		for _, token := range []string{pair.Access, fixtureStatic} {
+			for _, rpc := range []struct{ payload, reply string }{{eventRequest, eventReply}, {toolRequest, toolReply}} {
+				response := request(client, "POST", ts.URL+"/mcp", "application/json", rpc.payload,
+					"Authorization", "Bearer "+token, principalHeader, "spoof", grantHeader, randomValue())
+				Expect(response.StatusCode).To(Equal(http.StatusOK))
+				Expect(response.Header.Get("Mcp-Session-Id")).To(Equal("fixture-session"))
+				Expect(bodyOf(response)).To(Equal(rpc.reply))
+				checkForwarded(rpc.payload)
+			}
+		}
+		Expect(post(client, ts.URL, "/auth/revoke", url.Values{"client_id": {id}, "token": {pair.Refresh}}).StatusCode).To(Equal(http.StatusOK))
 
 		for _, rejected := range []*http.Response{
+			request(client, "POST", ts.URL+"/mcp", "application/json", eventRequest, "Authorization", "Bearer "+pair.Access),
 			request(client, "GET", ts.URL+"/mcp", "", "", "Authorization", "Bearer "+businessKey),
 			request(client, "GET", ts.URL+"/mcp", "", "", apiKeyHeader, businessKey),
 		} {

@@ -45,10 +45,6 @@ type tokenPair struct {
 	Scope     string `json:"scope"`
 }
 
-func openStore(ctx context.Context, dsn string) (*store, error) {
-	return openConfiguredStore(ctx, config{database: dsn})
-}
-
 func openConfiguredStore(ctx context.Context, cfg config) (*store, error) {
 	dsn := cfg.database
 	u, err := url.Parse(dsn)
@@ -80,11 +76,8 @@ func openConfiguredStore(ctx context.Context, cfg config) (*store, error) {
 	pool.SetMaxOpenConns(12)
 	pool.SetMaxIdleConns(4)
 	pool.SetConnMaxIdleTime(5 * time.Minute)
-	db := &store{orm: orm, pool: pool}
-	if cfg.sharedDatabase {
-		db.issuer, db.resource = cfg.issuer, cfg.resource
-		db.namespace = digest(cfg.issuer+"\x00"+cfg.resource) + ":"
-	}
+	db := &store{orm: orm, pool: pool, issuer: cfg.issuer, resource: cfg.resource,
+		namespace: digest(cfg.issuer+"\x00"+cfg.resource) + ":"}
 	if err := db.migrate(ctx); err != nil {
 		_ = pool.Close()
 		return nil, err
@@ -112,24 +105,6 @@ func (db *store) migrate(ctx context.Context) error {
 		// Preserve the schema and defaults of databases created by earlier binaries.
 		// The ORM writes all required values on both existing and fresh databases.
 		migrator := tx.Migrator()
-		if !migrator.HasTable(&storageMode{}) {
-			if db.namespace != "" && migrator.HasTable(&oauthClient{}) {
-				return errors.New("shared mode requires a new sidecar database")
-			}
-			if err := migrator.CreateTable(&storageMode{}); err != nil {
-				return err
-			}
-			if err := tx.Create(&storageMode{ID: 1, Shared: db.namespace != ""}).Error; err != nil {
-				return err
-			}
-		}
-		mode := storageMode{ID: 1}
-		if err := tx.Take(&mode).Error; err != nil {
-			return err
-		}
-		if mode.Shared != (db.namespace != "") {
-			return errors.New("database mode does not match DATABASE_SHARED")
-		}
 		for _, model := range initialModels {
 			if !migrator.HasTable(model) {
 				if err := migrator.CreateTable(model); err != nil {
@@ -138,47 +113,10 @@ func (db *store) migrate(ctx context.Context) error {
 			}
 		}
 		if !migrator.HasColumn(&tokenFamily{}, "MaxExpiresAt") {
-			if err := migrator.AddColumn(&tokenFamily{}, "MaxExpiresAt"); err != nil {
-				return err
-			}
+			return migrator.AddColumn(&tokenFamily{}, "MaxExpiresAt")
 		}
-		return migrateProxyOwners(tx)
+		return nil
 	})
-}
-
-// Earlier gateway tables tied the owner column directly to an OAuth family.
-// Preserve existing owner IDs and move the optional relationship to its own
-// column before permitting static owners.
-func migrateProxyOwners(tx *gorm.DB) error {
-	migrator := tx.Migrator()
-	for _, table := range []struct {
-		model         any
-		oldConstraint string
-	}{
-		{&proxySubscription{}, "proxy_subscriptions_family_fkey"},
-		{&proxyApproval{}, "proxy_approvals_family_fkey"},
-	} {
-		if !migrator.HasConstraint(table.model, table.oldConstraint) {
-			continue
-		}
-		if err := migrator.AddColumn(table.model, "OAuthFamilyID"); err != nil {
-			return err
-		}
-		if err := tx.Model(table.model).Where(clause.Neq{Column: "family_id", Value: ""}).
-			UpdateColumn("oauth_family_id", clause.Column{Name: "family_id"}).Error; err != nil {
-			return err
-		}
-		if err := migrator.CreateIndex(table.model, "OAuthFamilyID"); err != nil {
-			return err
-		}
-		if err := migrator.CreateConstraint(table.model, "Family"); err != nil {
-			return err
-		}
-		if err := migrator.DropConstraint(table.model, table.oldConstraint); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (db *store) transaction(ctx context.Context, f func(*gorm.DB) error) error {
@@ -484,28 +422,20 @@ func (db *store) cleanup(ctx context.Context) error {
 	return db.transaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
 		expired := clause.Lte{Column: "expires_at", Value: now}
-		bound := tx
-		access := tx
-		cache := tx
-		rates := tx
-		if db.namespace != "" {
-			binding := map[string]any{"issuer": db.issuer, "resource": db.resource}
-			bound = tx.Where(binding)
-			access = boundAccessTokens(tx, binding)
-			cache = tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"})
-			rates = tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"})
-		}
-		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}, &proxySubscription{}, &proxyApproval{}} {
+		binding := map[string]any{"issuer": db.issuer, "resource": db.resource}
+		bound := tx.Where(binding)
+		for _, model := range []any{&tokenFamily{}, &authorizationCode{}, &browserSessionRow{}} {
 			if err := bound.Session(&gorm.Session{}).Where(expired).Delete(model).Error; err != nil {
 				return err
 			}
 		}
-		if err := access.Where(expired).Delete(&accessToken{}).Error; err != nil {
+		if err := boundAccessTokens(tx, binding).Where(expired).Delete(&accessToken{}).Error; err != nil {
 			return err
 		}
-		if err := cache.Where(expired).Delete(&cimdCacheEntry{}).Error; err != nil {
+		if err := tx.Where(clause.Like{Column: "id", Value: db.namespace + "%"}).Where(expired).Delete(&cimdCacheEntry{}).Error; err != nil {
 			return err
 		}
-		return rates.Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
+		return tx.Where(clause.Like{Column: "bucket", Value: db.namespace + "%"}).
+			Where(clause.Lt{Column: "window_start", Value: now.Add(-2 * time.Minute)}).Delete(&rateLimit{}).Error
 	})
 }

@@ -19,20 +19,18 @@ import (
 )
 
 type server struct {
-	cfg       config
-	db        *store
-	metadata  *metadataClient
-	proxy     *httputil.ReverseProxy
-	oidcHTTP  *http.Client
-	eventHTTP *http.Client
-	logger    *log.Logger
+	cfg      config
+	db       *store
+	metadata *metadataClient
+	proxy    *httputil.ReverseProxy
+	oidcHTTP *http.Client
+	logger   *log.Logger
 }
 
 func newServer(cfg config, db *store) *server {
 	logger := log.Default()
 	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg.upstream, logger),
-		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient(),
-		eventHTTP: newMetadataClient(cfg.eventTrusted, net.DefaultResolver).http}
+		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient()}
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,12 +38,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cache-Control", "no-store")
-	if len(s.cfg.eventKey) > 0 && strings.HasPrefix(r.URL.EscapedPath(), webhookPath) {
-		if method(w, r, "POST") {
-			s.receiveEvent(w, r)
-		}
-		return
-	}
 	if r.URL.EscapedPath() == resourcePath(s.cfg.resourceURL) {
 		if method(w, r, "POST, GET, DELETE") {
 			s.serveMCP(w, r)
@@ -290,9 +282,8 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "MCP request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	var body []byte
 	if r.Body != nil && r.Body != http.NoBody {
-		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.maxBody))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.maxBody))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -305,15 +296,6 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.Body.Close()
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
-	}
-	if s.cfg.upstreamAPIKey != "" && r.Method == http.MethodPost {
-		ownerID := identity.grantID
-		if ownerID == "" {
-			ownerID = s.staticOwnerID()
-		}
-		if s.mediateMCP(w, r, body, ownerID) {
-			return
-		}
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
 	if len(s.cfg.grantStatusDigest) > 0 || s.cfg.upstreamAPIKey != "" {

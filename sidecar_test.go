@@ -57,6 +57,10 @@ func lookup(env map[string]string) func(string) string {
 	return func(k string) string { return env[k] }
 }
 
+func openStore(ctx context.Context, dsn string) (*store, error) {
+	return openConfiguredStore(ctx, config{database: dsn, issuer: fixtureIssuer, resource: fixtureResource})
+}
+
 func integrationDB(ctx context.Context) *store {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -546,7 +550,7 @@ var _ = Describe("the HTTP OAuth sidecar with PostgreSQL", func() {
 		Expect(failures).To(ConsistOf(nil, nil))
 		Expect(allowed).To(ConsistOf(true, false))
 		expired := time.Now().Add(-2 * time.Minute)
-		Expect(replicas[0].orm.WithContext(ctx).Model(&rateLimit{Bucket: "shared-fixture-bucket"}).
+		Expect(replicas[0].orm.WithContext(ctx).Model(&rateLimit{Bucket: replicas[0].namespace + "shared-fixture-bucket"}).
 			Update("window_start", expired).Error).To(Succeed())
 		reset, err := replicas[1].allow(ctx, "shared-fixture-bucket", 1)
 		Expect(err).NotTo(HaveOccurred())
