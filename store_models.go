@@ -97,18 +97,19 @@ type rateLimit struct {
 	Attempts    int32     `gorm:"not null"`
 }
 
-// The sidecar owns subscriptions that need OAuth revocation checks.
+// Gateway subscriptions retain ownership and use an optional OAuth family for cascading cleanup.
 type proxySubscription struct {
-	ID         string      `gorm:"primaryKey"`
-	FamilyID   string      `gorm:"not null;index"`
-	Family     tokenFamily `gorm:"foreignKey:FamilyID;constraint:proxy_subscriptions_family_fkey,OnDelete:CASCADE"`
-	Issuer     string      `gorm:"not null"`
-	Resource   string      `gorm:"not null"`
-	Callback   string      `gorm:"not null"`
-	Secret     []byte      `gorm:"not null"`
-	Generation string      `gorm:"not null"`
-	ExpiresAt  time.Time   `gorm:"not null;index"`
-	Ready      bool        `gorm:"not null"`
+	ID            string      `gorm:"primaryKey"`
+	OwnerID       string      `gorm:"column:family_id;not null;index:idx_proxy_subscriptions_family_id"`
+	OAuthFamilyID *string     `gorm:"column:oauth_family_id;index"`
+	Family        tokenFamily `gorm:"foreignKey:OAuthFamilyID;constraint:proxy_subscriptions_oauth_family_fkey,OnDelete:CASCADE"`
+	Issuer        string      `gorm:"not null"`
+	Resource      string      `gorm:"not null"`
+	Callback      string      `gorm:"not null"`
+	Secret        []byte      `gorm:"not null"`
+	Generation    string      `gorm:"not null"`
+	ExpiresAt     time.Time   `gorm:"not null;index"`
+	Ready         bool        `gorm:"not null"`
 }
 
 type proxyReceipt struct {
@@ -118,13 +119,14 @@ type proxyReceipt struct {
 }
 
 type proxyApproval struct {
-	FamilyID   string      `gorm:"primaryKey"`
-	Family     tokenFamily `gorm:"foreignKey:FamilyID;constraint:proxy_approvals_family_fkey,OnDelete:CASCADE"`
-	Digest     string      `gorm:"primaryKey"`
-	UpstreamID []byte      `gorm:"not null"`
-	Issuer     string      `gorm:"not null"`
-	Resource   string      `gorm:"not null"`
-	ExpiresAt  time.Time   `gorm:"not null;index"`
+	OwnerID       string      `gorm:"column:family_id;primaryKey"`
+	OAuthFamilyID *string     `gorm:"column:oauth_family_id;index"`
+	Family        tokenFamily `gorm:"foreignKey:OAuthFamilyID;constraint:proxy_approvals_oauth_family_fkey,OnDelete:CASCADE"`
+	Digest        string      `gorm:"primaryKey"`
+	UpstreamID    []byte      `gorm:"not null"`
+	Issuer        string      `gorm:"not null"`
+	Resource      string      `gorm:"not null"`
+	ExpiresAt     time.Time   `gorm:"not null;index"`
 }
 
 // Keep referenced tables before their dependents.

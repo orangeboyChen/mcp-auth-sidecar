@@ -18,7 +18,11 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-const proxyFixtureKey = "synthetic-upstream-key-not-the-oauth-token"
+const (
+	proxyFixtureKey   = "synthetic-upstream-key-not-the-oauth-token"
+	proxyStaticToken  = "synthetic-static-bearer-key-for-gateway"
+	proxyRotatedToken = "synthetic-replacement-static-key-for-gateway"
+)
 
 type fixtureRoundTrip func(*http.Request) (*http.Response, error)
 
@@ -130,6 +134,7 @@ var _ = Describe("API-key upstream mediation", func() {
 		env := envFixture()
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
 		env["UPSTREAM_API_KEY"] = proxyFixtureKey
+		env["STATIC_BEARER_TOKEN"] = proxyStaticToken
 		env["EVENTS_CALLBACK_HOST"] = "receiver.example.test"
 		env["EVENTS_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
 		cfg, err := loadConfig(lookup(env))
@@ -207,6 +212,22 @@ var _ = Describe("API-key upstream mediation", func() {
 		Expect(send(callbackURL.Load().(string), callbackKey.Load().([]byte), "removed-at-receiver", now(), payload, true)).To(Equal(410))
 		eventClientStatus.Store(204)
 		Expect(send(callbackURL.Load().(string), callbackKey.Load().([]byte), "removed-at-receiver", now(), payload, true)).To(Equal(410))
+
+		Expect(bodyOf(proxyRPC(h, public.URL, proxyStaticToken, "events/subscribe", event))).To(ContainSubstring("sub_"))
+		staticURL, staticKey := callbackURL.Load().(string), callbackKey.Load().([]byte)
+		Expect(staticURL).NotTo(Equal(urlFor))
+		Expect(bodyOf(proxyRPC(h, public.URL, unrelated.Access, "events/unsubscribe", unsubscribe))).To(ContainSubstring("fixture-subscription"))
+		Expect(send(staticURL, staticKey, "static-event", now(), payload, true)).To(Equal(204))
+		Expect(bodyOf(proxyRPC(h, public.URL, proxyStaticToken, "events/unsubscribe", unsubscribe))).To(ContainSubstring("fixture-subscription"))
+		Expect(send(staticURL, staticKey, "static-unsubscribed", now(), payload, true)).To(Equal(410))
+
+		Expect(bodyOf(proxyRPC(h, public.URL, proxyStaticToken, "events/subscribe", event))).To(ContainSubstring("sub_"))
+		env["STATIC_BEARER_TOKEN"] = proxyRotatedToken
+		rotated, err := loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		replica, _ := site(newServer(rotated, db))
+		publicBase.Store(replica.URL)
+		Expect(send(staticURL, staticKey, "static-token-rotated", now(), payload, true)).To(Equal(410))
 	})
 
 	It("binds configured preview outputs to the OAuth grant before forwarding a confirmation", func(ctx SpecContext) {
@@ -245,6 +266,7 @@ var _ = Describe("API-key upstream mediation", func() {
 		env := envFixture()
 		env["UPSTREAM_URL"] = upstream.URL + "/mcp"
 		env["UPSTREAM_API_KEY"] = proxyFixtureKey
+		env["STATIC_BEARER_TOKEN"] = proxyStaticToken
 		env["UPSTREAM_APPROVAL_ID_FIELDS"] = "confirmation_id"
 		env["UPSTREAM_APPROVAL_PREVIEW_TOOLS"] = "preview_*"
 		cfg, err := loadConfig(lookup(env))
@@ -254,8 +276,8 @@ var _ = Describe("API-key upstream mediation", func() {
 		id, first := proxyLogin(h, public.URL)
 		_, other := proxyLogin(h, public.URL)
 		input := func(tool string, args any) map[string]any { return map[string]any{"name": tool, "arguments": args} }
-		parsePreview := func(tool string, raw bool) string {
-			payload := bodyOf(proxyRPC(h, public.URL, first.Access, "tools/call", input(tool, nil)))
+		parsePreview := func(access, tool string, raw bool) string {
+			payload := bodyOf(proxyRPC(h, public.URL, access, "tools/call", input(tool, nil)))
 			Expect(payload).NotTo(ContainSubstring("fixture-preview-id"))
 			Expect(payload).NotTo(ContainSubstring("fixture-text-id"))
 			var output struct {
@@ -273,8 +295,8 @@ var _ = Describe("API-key upstream mediation", func() {
 			Expect(alias).To(MatchRegexp(opaqueValue.String()))
 			return alias
 		}
-		previewID := parsePreview("preview_structured", false)
-		textID := parsePreview("preview_text", true)
+		previewID := parsePreview(first.Access, "preview_structured", false)
+		textID := parsePreview(first.Access, "preview_text", true)
 		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "tools/call", input("preview_invalid", nil)))).To(ContainSubstring("Unexpected upstream response"))
 		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "tools/call", input("confirm", "not an object")))).To(ContainSubstring("Invalid tool arguments"))
 		Expect(request(h, "POST", public.URL+"/mcp", "application/json", "invalid-json", "Authorization", "Bearer "+first.Access).StatusCode).To(Equal(400))
@@ -295,7 +317,22 @@ var _ = Describe("API-key upstream mediation", func() {
 		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "tools/call", input("confirm",
 			map[string]string{"confirmation_id": textID})))).To(ContainSubstring("ok"))
 		Expect(applied.Load()).To(Equal(int32(2)))
-		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "events/subscribe", map[string]any{}))).To(ContainSubstring("OAuth event forwarding is unavailable"))
+
+		staticID := parsePreview(proxyStaticToken, "preview_structured", false)
+		confirmStatic := input("confirm", map[string]any{"confirmation_id": staticID, "confirmed": true})
+		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "tools/call", confirmStatic))).To(ContainSubstring("Approval is unavailable"))
+		Expect(bodyOf(proxyRPC(h, public.URL, proxyStaticToken, "tools/call", confirm))).To(ContainSubstring("Approval is unavailable"))
+		Expect(bodyOf(proxyRPC(h, public.URL, proxyStaticToken, "tools/call", confirmStatic))).To(ContainSubstring("ok"))
+		Expect(applied.Load()).To(Equal(int32(3)))
+
+		env["STATIC_BEARER_TOKEN"] = proxyRotatedToken
+		rotated, err := loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		replica, replicaClient := site(newServer(rotated, db))
+		Expect(proxyRPC(replicaClient, replica.URL, proxyStaticToken, "tools/call", confirmStatic).StatusCode).To(Equal(401))
+		Expect(bodyOf(proxyRPC(replicaClient, replica.URL, proxyRotatedToken, "tools/call", confirmStatic))).To(ContainSubstring("Approval is unavailable"))
+		Expect(applied.Load()).To(Equal(int32(3)))
+		Expect(bodyOf(proxyRPC(h, public.URL, first.Access, "events/subscribe", map[string]any{}))).To(ContainSubstring("Event forwarding is unavailable"))
 		Expect(proxyRPC(h, public.URL, first.Access, "tools/list", map[string]string{},
 			"Mcp-Method", "tools/call").StatusCode).To(Equal(400))
 	})

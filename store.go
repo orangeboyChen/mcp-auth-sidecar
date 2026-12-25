@@ -138,10 +138,47 @@ func (db *store) migrate(ctx context.Context) error {
 			}
 		}
 		if !migrator.HasColumn(&tokenFamily{}, "MaxExpiresAt") {
-			return migrator.AddColumn(&tokenFamily{}, "MaxExpiresAt")
+			if err := migrator.AddColumn(&tokenFamily{}, "MaxExpiresAt"); err != nil {
+				return err
+			}
 		}
-		return nil
+		return migrateProxyOwners(tx)
 	})
+}
+
+// Earlier gateway tables tied the owner column directly to an OAuth family.
+// Preserve existing owner IDs and move the optional relationship to its own
+// column before permitting static owners.
+func migrateProxyOwners(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	for _, table := range []struct {
+		model         any
+		oldConstraint string
+	}{
+		{&proxySubscription{}, "proxy_subscriptions_family_fkey"},
+		{&proxyApproval{}, "proxy_approvals_family_fkey"},
+	} {
+		if !migrator.HasConstraint(table.model, table.oldConstraint) {
+			continue
+		}
+		if err := migrator.AddColumn(table.model, "OAuthFamilyID"); err != nil {
+			return err
+		}
+		if err := tx.Model(table.model).Where(clause.Neq{Column: "family_id", Value: ""}).
+			UpdateColumn("oauth_family_id", clause.Column{Name: "family_id"}).Error; err != nil {
+			return err
+		}
+		if err := migrator.CreateIndex(table.model, "OAuthFamilyID"); err != nil {
+			return err
+		}
+		if err := migrator.CreateConstraint(table.model, "Family"); err != nil {
+			return err
+		}
+		if err := migrator.DropConstraint(table.model, table.oldConstraint); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (db *store) transaction(ctx context.Context, f func(*gorm.DB) error) error {

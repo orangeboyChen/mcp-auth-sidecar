@@ -306,8 +306,14 @@ func (s *server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 	}
-	if s.cfg.upstreamAPIKey != "" && r.Method == http.MethodPost && s.mediateMCP(w, r, body, identity.grantID) {
-		return
+	if s.cfg.upstreamAPIKey != "" && r.Method == http.MethodPost {
+		ownerID := identity.grantID
+		if ownerID == "" {
+			ownerID = s.staticOwnerID()
+		}
+		if s.mediateMCP(w, r, body, ownerID) {
+			return
+		}
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
 	if len(s.cfg.grantStatusDigest) > 0 || s.cfg.upstreamAPIKey != "" {

@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"io"
@@ -22,6 +23,22 @@ var (
 	fieldName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	toolName  = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 )
+
+const staticOwnerPrefix = "static:"
+
+func (s *server) staticOwnerID() string {
+	if len(s.cfg.staticDigest) == 0 {
+		return ""
+	}
+	return staticOwnerPrefix + hex.EncodeToString(s.cfg.staticDigest)
+}
+
+func oauthFamilyID(ownerID string) *string {
+	if strings.HasPrefix(ownerID, staticOwnerPrefix) {
+		return nil
+	}
+	return &ownerID
+}
 
 const mediatedLimit = 1 << 20
 
@@ -68,7 +85,7 @@ func canonicalKeys(fields map[string]json.RawMessage, names ...string) bool {
 	return true
 }
 
-func (s *server) mediateMCP(w http.ResponseWriter, r *http.Request, body []byte, grant string) bool {
+func (s *server) mediateMCP(w http.ResponseWriter, r *http.Request, body []byte, ownerID string) bool {
 	// A key-authenticated upstream sees one principal. Inspect requests that
 	// need narrower authorization before sending the shared key.
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -87,15 +104,15 @@ func (s *server) mediateMCP(w http.ResponseWriter, r *http.Request, body []byte,
 	}
 	switch rpc.Method {
 	case "events/subscribe", "events/unsubscribe":
-		if len(s.cfg.eventKey) == 0 || grant == "" || len(rpc.ID) == 0 {
-			writeRPCError(w, rpc.ID, -32603, "OAuth event forwarding is unavailable")
+		if len(s.cfg.eventKey) == 0 || ownerID == "" || len(rpc.ID) == 0 {
+			writeRPCError(w, rpc.ID, -32603, "Event forwarding is unavailable")
 			return true
 		}
-		s.proxyEventRequest(w, r, rpc, grant)
+		s.proxyEventRequest(w, r, rpc, ownerID)
 		return true
 	case "tools/call":
 		if len(s.cfg.approvalFields) > 0 {
-			return s.proxyApprovalRequest(w, r, rpc, grant, body)
+			return s.proxyApprovalRequest(w, r, rpc, ownerID, body)
 		}
 	}
 	return false
@@ -166,7 +183,7 @@ func (s *server) isPreviewTool(name string) bool {
 	return false
 }
 
-func (s *server) proxyApprovalRequest(w http.ResponseWriter, r *http.Request, rpc upstreamRPC, grant string, body []byte) bool {
+func (s *server) proxyApprovalRequest(w http.ResponseWriter, r *http.Request, rpc upstreamRPC, ownerID string, body []byte) bool {
 	var inbound struct {
 		Params struct {
 			Name      string
@@ -190,22 +207,22 @@ func (s *server) proxyApprovalRequest(w http.ResponseWriter, r *http.Request, rp
 	if len(values) == 0 && !preview {
 		return false
 	}
-	if len(rpc.ID) == 0 || grant == "" {
-		writeRPCError(w, rpc.ID, -32603, "Approval-protected tool calls require an OAuth grant")
+	if len(rpc.ID) == 0 || ownerID == "" {
+		writeRPCError(w, rpc.ID, -32603, "Approval-protected tool calls require an authenticated request with an ID")
 		return true
 	}
 	authorization := s.db.orm.WithContext(r.Context()).Where(map[string]any{
-		"family_id": grant, "issuer": s.cfg.issuer, "resource": s.cfg.resource,
+		"family_id": ownerID, "issuer": s.cfg.issuer, "resource": s.cfg.resource,
 	})
 	for field, value := range values {
 		row := proxyApproval{Digest: digest(value)}
 		if err := authorization.Session(&gorm.Session{}).Where(unexpired(time.Now())).Take(&row).Error; err != nil {
-			writeRPCError(w, rpc.ID, -32603, "Approval is unavailable for this OAuth grant")
+			writeRPCError(w, rpc.ID, -32603, "Approval is unavailable for this credential")
 			return true
 		}
 		upstreamID, err := s.approvalCipher().Open(nil, nil, row.UpstreamID, []byte(row.Digest))
 		if err != nil {
-			writeRPCError(w, rpc.ID, -32603, "Approval is unavailable for this OAuth grant")
+			writeRPCError(w, rpc.ID, -32603, "Approval is unavailable for this credential")
 			return true
 		}
 		inbound.Params.Arguments[field], _ = json.Marshal(string(upstreamID))
@@ -240,7 +257,7 @@ func (s *server) proxyApprovalRequest(w http.ResponseWriter, r *http.Request, rp
 			if !found {
 				alias = randomValue()
 				key := digest(alias)
-				row := proxyApproval{FamilyID: grant, Digest: key, Issuer: s.cfg.issuer, Resource: s.cfg.resource,
+				row := proxyApproval{OwnerID: ownerID, OAuthFamilyID: oauthFamilyID(ownerID), Digest: key, Issuer: s.cfg.issuer, Resource: s.cfg.resource,
 					UpstreamID: s.approvalCipher().Seal(nil, nil, []byte(original), []byte(key)),
 					ExpiresAt:  time.Now().Add(30 * time.Minute)}
 				if err := s.db.orm.WithContext(r.Context()).Create(&row).Error; err != nil {

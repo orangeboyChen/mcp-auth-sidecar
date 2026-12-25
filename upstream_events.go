@@ -68,7 +68,7 @@ func (s *server) eventBinding(id string) map[string]any {
 	return map[string]any{"id": id, "issuer": s.cfg.issuer, "resource": s.cfg.resource}
 }
 
-func (s *server) proxyEventRequest(w http.ResponseWriter, r *http.Request, rpc upstreamRPC, grant string) {
+func (s *server) proxyEventRequest(w http.ResponseWriter, r *http.Request, rpc upstreamRPC, ownerID string) {
 	ctx := r.Context()
 	var name, destination, encodedSecret string
 	var delivery map[string]json.RawMessage
@@ -92,7 +92,7 @@ func (s *server) proxyEventRequest(w http.ResponseWriter, r *http.Request, rpc u
 		filter = map[string]any{}
 	}
 	canonical, _ := json.Marshal(filter)
-	id := challenge(strings.Join([]string{s.cfg.issuer, s.cfg.resource, grant, name, destination, string(canonical)}, "\x00"))
+	id := challenge(strings.Join([]string{s.cfg.issuer, s.cfg.resource, ownerID, name, destination, string(canonical)}, "\x00"))
 	upstreamURL := s.cfg.resourceURL.Scheme + "://" + s.cfg.resourceURL.Host + webhookPath + id
 	delivery["url"], _ = json.Marshal(upstreamURL)
 	db := s.db.orm.WithContext(ctx)
@@ -130,7 +130,7 @@ func (s *server) proxyEventRequest(w http.ResponseWriter, r *http.Request, rpc u
 			})
 			return
 		}
-		row = proxySubscription{ID: id, FamilyID: grant, Issuer: s.cfg.issuer, Resource: s.cfg.resource,
+		row = proxySubscription{ID: id, OwnerID: ownerID, OAuthFamilyID: oauthFamilyID(ownerID), Issuer: s.cfg.issuer, Resource: s.cfg.resource,
 			Callback: destination, Secret: s.eventCipher().Seal(nil, nil, secret, []byte(id)), Generation: randomValue(), ExpiresAt: time.Now().UTC().Add(time.Duration(ttl) * time.Millisecond)}
 		change := clause.OnConflict{Columns: []clause.Column{{Name: "id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"secret", "generation", "expires_at", "ready"})}
@@ -245,16 +245,22 @@ func (s *server) receiveEvent(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		family := tokenFamily{ID: sub.FamilyID}
-		// The shared lock orders the outbound send against grant revocation.
-		err = tx.Clauses(clause.Locking{Strength: "SHARE"}).Where(map[string]any{
-			"issuer": s.cfg.issuer, "resource": s.cfg.resource, "revoked": false,
-		}).Where(unexpired(time.Now())).Take(&family).Error
-		if errors.Is(err, errMissing) {
-			return nil
-		}
-		if err != nil {
-			return err
+		if strings.HasPrefix(sub.OwnerID, staticOwnerPrefix) {
+			if !equalSecret(sub.OwnerID, s.staticOwnerID()) {
+				return nil
+			}
+		} else {
+			family := tokenFamily{ID: sub.OwnerID}
+			// The shared lock orders the outbound send against grant revocation.
+			err = tx.Clauses(clause.Locking{Strength: "SHARE"}).Where(map[string]any{
+				"issuer": s.cfg.issuer, "resource": s.cfg.resource, "revoked": false,
+			}).Where(unexpired(time.Now())).Take(&family).Error
+			if errors.Is(err, errMissing) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 		}
 		err = tx.Clauses(writeLock).Where(binding).Where(unexpired(time.Now())).Take(&sub).Error
 		if errors.Is(err, errMissing) {

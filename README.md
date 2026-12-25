@@ -106,26 +106,29 @@ After validating the client, the sidecar sends only the configured key as
 authentication. Client-supplied authorization and identity headers are
 stripped before forwarding.
 
-OAuth webhook subscriptions require `EVENTS_ENCRYPTION_KEY` and
+Gateway webhook subscriptions for OAuth and static Bearer clients require `EVENTS_ENCRYPTION_KEY` and
 `EVENTS_CALLBACK_HOST`. The sidecar verifies the client's callback and
 replaces the application-facing webhook destination with its own callback under
 `/_mcp/events/` on the public resource origin. Route that path to the sidecar and
 allow the sidecar's HTTPS callback host under the application's existing
 outbound webhook policy. The application still authenticates through its
 original API key and uses its existing event interface. The sidecar validates
-application signatures, checks the OAuth grant before delivery, and signs the
-callback for the client. The same grant retains its subscription after token
-refresh. Revocation or expiration stops callbacks. Existing direct
+application signatures, checks the owning credential before delivery, and
+signs the callback for the client. An OAuth grant keeps its subscription after
+refresh. Revocation or expiration stops OAuth callbacks. Static subscriptions
+and pending approvals belong to the configured static secret. Rotate or remove
+it on all replicas to invalidate those subscriptions and handles. Existing direct
 application-key subscriptions are handled by the application as usual.
 
 For applications that use a preview-and-confirm tool flow, set
 `UPSTREAM_APPROVAL_PREVIEW_TOOLS` to the preview tools and
 `UPSTREAM_APPROVAL_ID_FIELDS` to their confirmation ID fields. For example,
 use `preview_*` and `confirmation_id` for a service with those tool and field
-names. Protected previews use JSON responses. The gateway replaces each preview ID with an opaque handle bound to its OAuth
-grant. Confirmations must use that handle. The gateway checks ownership and
-restores the original ID before forwarding. The upstream retains its own permission checks
-and confirmation rules.
+names. Protected previews use JSON responses. The gateway replaces each
+preview ID with an opaque handle bound to its OAuth grant or static Bearer
+credential. Confirmations must use that handle. The gateway checks ownership
+and restores the original ID before forwarding. The upstream retains its own
+permission checks and confirmation rules.
 
 The following header contract is available only for older upstreams that
 explicitly enable grant-status authentication without an upstream API key.
