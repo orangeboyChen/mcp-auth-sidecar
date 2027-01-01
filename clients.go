@@ -42,6 +42,7 @@ type ipResolver interface {
 type metadataClient struct {
 	http     *http.Client
 	cacheKey string
+	byID     map[string]*metadataClient
 }
 
 func newMetadataClient(trusted []netip.Prefix, resolver ipResolver) *metadataClient {
@@ -79,6 +80,25 @@ func newMetadataClient(trusted []netip.Prefix, resolver ipResolver) *metadataCli
 		Transport: transport, Timeout: 5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, cacheKey: strings.Join(policy, ",")}
+}
+
+// Scoped trust is selected by exact client ID before fetching, not by just the
+// connection hostname. Each transport retains the normal DNS and TLS policy.
+func newConfiguredMetadataClient(cfg config, resolver ipResolver) *metadataClient {
+	mc := newMetadataClient(cfg.trusted, resolver)
+	mc.byID = make(map[string]*metadataClient, len(cfg.trustedClients))
+	for id, prefixes := range cfg.trustedClients {
+		trusted := append(slices.Clone(cfg.trusted), prefixes...)
+		mc.byID[id] = newMetadataClient(trusted, resolver)
+	}
+	return mc
+}
+
+func (mc *metadataClient) forID(id string) *metadataClient {
+	if scoped := mc.byID[id]; scoped != nil {
+		return scoped
+	}
+	return mc
 }
 
 var specialIPv4 = [...]netip.Prefix{
@@ -304,6 +324,7 @@ func validateMetadata(m clientMetadata, id string) (client, bool) {
 }
 
 func (mc *metadataClient) discover(ctx context.Context, db *store, id string) (client, error) {
+	mc = mc.forID(id)
 	key := digest(mc.cacheKey + "\n" + id)
 	cached, err := db.cachedDocument(ctx, key)
 	if err == nil {

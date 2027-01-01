@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/mail"
 	"net/netip"
@@ -23,6 +25,7 @@ type config struct {
 	maxBody                          int64
 	dcr                              bool
 	trusted                          []netip.Prefix
+	trustedClients                   map[string][]netip.Prefix
 	oidcIssuer, oidcID, oidcSecret   string
 	oidcSubjects, oidcEmails         map[string]bool
 }
@@ -88,12 +91,15 @@ func loadConfig(get func(string) string) (config, error) {
 		return cfg, errors.New("ENABLE_DCR must be a boolean")
 	}
 	if raw := get("CIMD_TRUSTED_CIDRS"); raw != "" {
-		for s := range strings.SplitSeq(raw, ",") {
-			prefix, err := netip.ParsePrefix(strings.TrimSpace(s))
-			if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
-				return cfg, errors.New("CIMD_TRUSTED_CIDRS must contain IPv4 or IPv6 CIDRs")
-			}
-			cfg.trusted = append(cfg.trusted, prefix.Masked())
+		cfg.trusted, err = parsePrefixes(strings.Split(raw, ","))
+		if err != nil {
+			return cfg, errors.New("CIMD_TRUSTED_CIDRS must contain IPv4 or IPv6 CIDRs")
+		}
+	}
+	if raw := get("CIMD_TRUSTED_CLIENTS"); raw != "" {
+		cfg.trustedClients, err = parseTrustedClients(raw)
+		if err != nil {
+			return cfg, err
 		}
 	}
 	if raw := get("OIDC_ALLOWED_SUBJECTS"); raw != "" {
@@ -132,6 +138,47 @@ func loadConfig(get func(string) string) (config, error) {
 	}
 
 	return cfg, nil
+}
+
+// parsePrefixes rejects ambiguous IPv4-mapped prefixes and blanket trust.
+func parsePrefixes(values []string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, value := range values {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil || prefix.Bits() == 0 || prefix.Addr().Is4In6() {
+			return nil, errors.New("invalid trusted CIDR")
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func parseTrustedClients(raw string) (map[string][]netip.Prefix, error) {
+	var entries []struct {
+		URL   string   `json:"url"`
+		CIDRs []string `json:"cidrs"`
+	}
+	invalid := errors.New("CIMD_TRUSTED_CLIENTS must be a JSON array of exact HTTPS metadata URLs and nonempty CIDR arrays")
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&entries); err != nil || entries == nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, invalid
+	}
+	clients := make(map[string][]netip.Prefix, len(entries))
+	for _, entry := range entries {
+		if !validCIMD(entry.URL) || len(entry.CIDRs) == 0 {
+			return nil, invalid
+		}
+		if _, exists := clients[entry.URL]; exists {
+			return nil, errors.New("CIMD_TRUSTED_CLIENTS contains a duplicate metadata URL")
+		}
+		prefixes, err := parsePrefixes(entry.CIDRs)
+		if err != nil {
+			return nil, invalid
+		}
+		clients[entry.URL] = prefixes
+	}
+	return clients, nil
 }
 
 func serviceURL(raw string, httpsOnly bool) (*url.URL, error) {
