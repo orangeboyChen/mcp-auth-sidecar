@@ -29,7 +29,7 @@ type server struct {
 func newServer(cfg config, db *store) *server {
 	logger := log.Default()
 	return &server{cfg: cfg, db: db, logger: logger, proxy: newProxy(cfg, logger),
-		metadata: newMetadataClient(cfg.trusted, net.DefaultResolver), oidcHTTP: newOIDCClient()}
+		metadata: newConfiguredMetadataClient(cfg, net.DefaultResolver), oidcHTTP: newOIDCClient()}
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -78,6 +78,66 @@ var _ = Describe("defensive configuration and URL policy", func() {
 		Expect(metadataPath(cfg.resourceURL)).To(Equal("/.well-known/oauth-protected-resource"))
 	})
 
+	It("configures exact CIMD metadata URLs without changing global address trust", func() {
+		const id = "https://private.example.test:8443/oauth/client.json?tenant=one"
+		env := envFixture()
+		env["CIMD_TRUSTED_CIDRS"] = "198.18.0.0/15"
+		env["CIMD_TRUSTED_CLIENTS"] = fmt.Sprintf(`[{"url":%q,"cidrs":["10.42.0.5/32","fd12:3456::2/128"]}]`, id)
+		cfg, err := loadConfig(lookup(env))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.trusted).To(Equal([]netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}))
+		Expect(cfg.trustedClients).To(Equal(map[string][]netip.Prefix{id: {netip.MustParsePrefix("10.42.0.5/32"), netip.MustParsePrefix("fd12:3456::2/128")}}))
+		for _, raw := range []string{"invalid", "null", "{}", "[] []", `[{"url":"https://private.example.test/meta","cidrs":["10.42.0.5/32"],"extra":true}]`, `[{"url":"http://private.example.test/meta","cidrs":["10.42.0.5/32"]}]`,
+			`[{"url":"https://private.example.test/meta","cidrs":[]}]`,
+			`[{"url":"https://private.example.test/meta","cidrs":["0.0.0.0/0"]}]`,
+			`[{"url":"https://private.example.test/meta","cidrs":["::ffff:10.42.0.5/128"]}]`,
+			fmt.Sprintf(`[{"url":%q,"cidrs":["10.42.0.5/32"]},{"url":%q,"cidrs":["10.42.0.6/32"]}]`, id, id),
+		} {
+			env["CIMD_TRUSTED_CLIENTS"] = raw
+			_, err := loadConfig(lookup(env))
+			Expect(err).To(MatchError(ContainSubstring("CIMD_TRUSTED_CLIENTS")), raw)
+		}
+	})
+
+	It("keeps scoped trust isolated by full client ID and rejects unsafe DNS answers", func(ctx SpecContext) {
+		const id = "https://private.example.test:8443/oauth/client.json?tenant=one"
+		cfg := fixtureConfig("")
+		cfg.trustedClients = map[string][]netip.Prefix{id: {
+			netip.MustParsePrefix("10.42.0.5/32"),
+			netip.MustParsePrefix("fd00::/8"),
+		}}
+		resolver := NewMockipResolver(gomock.NewController(GinkgoT()))
+		private := netip.MustParseAddr("10.42.0.5")
+		resolver.EXPECT().LookupNetIP(gomock.Any(), "ip", "private.example.test.").Return([]netip.Addr{private}, nil).Times(4)
+		mc := newConfiguredMetadataClient(cfg, resolver)
+		Expect(mc.forID(id)).NotTo(BeIdenticalTo(mc))
+		Expect(mc.forID(id).cacheKey).NotTo(Equal(mc.cacheKey))
+		stopped, cancel := context.WithCancel(ctx)
+		cancel()
+		// A canceled dial exercises the numeric address check without accessing a network.
+		dial := func(clientID string, dialCtx context.Context) error {
+			transport := mc.forID(clientID).http.Transport.(*http.Transport)
+			_, err := transport.DialContext(dialCtx, "tcp", "private.example.test:8443")
+			return err
+		}
+		Expect(outboundReason(dial(id, stopped))).To(Equal("canceled"))
+		for _, other := range []string{"https://private.example.test/oauth/client.json?tenant=one",
+			"https://private.example.test:8443/oauth/admin.json?tenant=one",
+			"https://private.example.test:8443/oauth/client.json?tenant=two"} {
+			Expect(mc.forID(other)).To(BeIdenticalTo(mc))
+			Expect(outboundReason(dial(other, ctx))).To(Equal("address_blocked"))
+		}
+		for _, blocked := range []netip.Addr{
+			netip.MustParseAddr("10.42.0.6"),
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr("169.254.169.254"),
+			netip.MustParseAddr("fd00:ec2::254"),
+		} {
+			resolver.EXPECT().LookupNetIP(gomock.Any(), "ip", "private.example.test.").Return([]netip.Addr{private, blocked}, nil)
+			Expect(outboundReason(dial(id, ctx))).To(Equal("address_blocked"))
+		}
+	})
+
 	It("validates client identifier and redirect syntax, allowing native loopback port selection", func() {
 		for _, raw := range []string{"http://example.test/meta", "https://example.test", "https://user@example.test/m",
 			"https://example.test/a/../m", "https://example.test/%2e/m", "https://example.test/a/%5ctest",
@@ -257,6 +317,53 @@ var _ = Describe("defensive configuration and URL policy", func() {
 })
 
 var _ = Describe("CIMD authorization with a synthetic metadata endpoint", func() {
+	It("uses scoped metadata trust through authorization and does not reuse its cache after removal", func(ctx SpecContext) {
+		const id = "https://private.example.test:8443/oauth/client.json"
+		db := integrationDB(ctx)
+		cfg := fixtureConfig("")
+		cfg.trustedClients = map[string][]netip.Prefix{id: {netip.MustParsePrefix("10.42.0.5/32")}}
+		resolver := NewMockipResolver(gomock.NewController(GinkgoT()))
+		resolver.EXPECT().LookupNetIP(gomock.Any(), "ip", "private.example.test.").Return([]netip.Addr{netip.MustParseAddr("10.42.0.5")}, nil).Times(2)
+		var hits atomic.Int32
+		fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			hits.Add(1)
+			Expect(r.URL.Path).To(Equal("/oauth/client.json"))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "max-age=120")
+			_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"Private metadata client","redirect_uris":[%q]}`, id, fixtureRedirect)
+		}))
+		DeferCleanup(fixture.Close)
+		svc := newServer(cfg, db)
+		svc.metadata = newConfiguredMetadataClient(cfg, resolver)
+		// Remap the scoped transport to the synthetic TLS listener. The DNS/IP
+		// policy itself is separately exercised with the real transport above.
+		target, err := url.Parse(fixture.URL)
+		Expect(err).NotTo(HaveOccurred())
+		transport := fixture.Client().Transport.(*http.Transport).Clone()
+		transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, target.Host)
+		}
+		transport.TLSClientConfig.ServerName = "example.com"
+		svc.metadata.forID(id).http.Transport = transport
+		ts, h := site(svc)
+		q := authorizeFields(id, randomValue())
+		_ = startLogin(h, ts.URL, q)
+		_ = startLogin(h, ts.URL, q)
+		Expect(hits.Load()).To(Equal(int32(1)))
+		q.Set("client_id", id+"?alternate=true")
+		response := request(h, "GET", ts.URL+"/auth/authorize?"+q.Encode(), "", "")
+		Expect(response.StatusCode).To(Equal(400))
+		Expect(bodyOf(response)).To(ContainSubstring("invalid_client"))
+		cfg.trustedClients = nil
+		svc.metadata = newConfiguredMetadataClient(cfg, resolver)
+		q.Set("client_id", id)
+		response = request(h, "GET", ts.URL+"/auth/authorize?"+q.Encode(), "", "")
+		Expect(response.StatusCode).To(Equal(400))
+		Expect(bodyOf(response)).To(ContainSubstring("invalid_client"))
+		Expect(hits.Load()).To(Equal(int32(1)))
+	})
+
 	It("consumes valid HTTPS client metadata and caches only fresh validated documents", func(ctx SpecContext) {
 		db := integrationDB(ctx)
 		cfg := fixtureConfig("")
